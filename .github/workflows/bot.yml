@@ -1,0 +1,54 @@
+name: Stock First Hour Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"   # страховка: если цепочка оборвалась — запустится снова
+
+concurrency:
+  group: stock-bot
+  cancel-in-progress: false  # новый запуск ждёт, пока закончится текущий (без двойного polling)
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Git identity
+        run: |
+          git config user.name "stock-bot"
+          git config user.email "stock-bot@users.noreply.github.com"
+
+      - name: Run bot (~5h25m)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_MINUTES: "325"
+          LOCAL_TZ: "Asia/Dushanbe"
+          LOCAL_NAME: "Душанбе"
+        run: python bot.py
+
+      - name: Save state
+        if: always()
+        run: |
+          git add state.json || true
+          git diff --cached --quiet || (git commit -m "state [skip ci]" && git pull --rebase --autostash && git push) || true
+
+      - name: Start next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run bot.yml
