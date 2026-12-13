@@ -1,13 +1,13 @@
-name: Stock First Hour Bot
+name: Sweep BOS Fibo Bot
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/30 * * * *"   # страховка: если цепочка оборвалась — запустится снова
+    - cron: "17 */6 * * *"   # страховка, если цепочка перезапуска оборвётся
 
 concurrency:
-  group: stock-bot
-  cancel-in-progress: false  # новый запуск ждёт, пока закончится текущий (без двойного polling)
+  group: sweep-bos-fibo-bot
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -16,39 +16,25 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-
       - run: pip install -r requirements.txt
-
-      - name: Git identity
-        run: |
-          git config user.name "stock-bot"
-          git config user.email "stock-bot@users.noreply.github.com"
-
-      - name: Run bot (~5h25m)
+      - run: |
+          git config user.name "bot"
+          git config user.email "bot@users.noreply.github.com"
+      - name: Run bot
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RUN_MINUTES: "325"
-          LOCAL_TZ: "Asia/Dushanbe"
-          LOCAL_NAME: "Душанбе"
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          RUN_MINUTES: "340"
         run: python bot.py
-
-      - name: Save state
-        if: always()
-        run: |
-          git add state.json || true
-          git diff --cached --quiet || (git commit -m "state [skip ci]" && git pull --rebase --autostash && git push) || true
-
-      - name: Start next run
-        if: always()
+      - name: Restart itself
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run bot.yml
+        run: gh workflow run bot.yml --ref ${{ github.ref_name }}
