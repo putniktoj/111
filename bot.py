@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -277,10 +279,29 @@ def make_chart(df, st, sym, tf, cfg):
 
 
 # ----------------------------------------------------------------- Telegram
+_sess = requests.Session()
+_sess.mount("https://", HTTPAdapter(max_retries=Retry(
+    total=3, connect=3, read=2, backoff_factor=1, allowed_methods=None,
+    status_forcelist=(500, 502, 503, 504))))
+
+
 def tg(method, data=None, files=None, timeout=30):
-    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}",
-                      data=data, files=files, timeout=timeout)
-    j = r.json()
+    last = None
+    for attempt in range(4):
+        try:
+            for f in (files or {}).values():          # перемотать буфер перед повтором
+                if hasattr(f[1], "seek"):
+                    f[1].seek(0)
+            r = _sess.post(f"https://api.telegram.org/bot{TOKEN}/{method}",
+                           data=data, files=files, timeout=timeout)
+            j = r.json()
+            break
+        except (requests.ConnectionError, requests.Timeout, ValueError) as e:
+            last = e
+            print(f"[tg] {method}: попытка {attempt + 1} не удалась: {e}", flush=True)
+            time.sleep(1 + attempt * 2)
+    else:
+        raise last
     if not j.get("ok"):
         raise RuntimeError(f"tg {method}: {j.get('description')}")
     return j["result"]
@@ -736,6 +757,13 @@ def main():
     load_state()
     if not TOKEN:
         raise SystemExit("Нет TELEGRAM_TOKEN")
+    try:
+        me = tg("getMe")
+        print(f"[start] бот @{me.get('username')} подключён к Telegram", flush=True)
+        tg("deleteWebhook", {"drop_pending_updates": "false"})
+    except Exception as e:
+        print(f"[start] ОШИБКА подключения к Telegram (проверь секрет TELEGRAM_TOKEN): {e}", flush=True)
+    print(f"[start] владелец: {owner()} · таймфреймы: {S['settings']['tfs']}", flush=True)
     deadline = time.time() + RUN_MIN * 60
     next_track = 0
     while time.time() < deadline:
@@ -765,11 +793,17 @@ def main():
                         lc[tf] = cur
                         due.append(tf)
                 if due:
-                    scan(tfs=due)
+                    try:
+                        n = scan(tfs=due)
+                        print(f"[scan] {due}: новых сигналов {n}", flush=True)
+                    except Exception:
+                        print(f"[scan] ошибка {due}", flush=True)
+                        traceback.print_exc()
             maybe_commit()
-        except Exception:
+        except Exception as e:
+            print(f"[loop] ошибка: {e}", flush=True)
             traceback.print_exc()
-            time.sleep(3)
+            time.sleep(5)
     maybe_commit(force=True)
 
 
