@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Sweep + BOS + Fibonacci screener bot (Binance USDT, Telegram, GitHub Actions).
+Sweep + RR screener bot (Binance USDT, Telegram, GitHub Actions).
 
 Стратегия:
-  1) Sweep ликвидности: свеча проколола значимый хай/лой.
-  2) BOS в обратную сторону: закрытие тела за последним свингом (+ FVG).
-  3) Фибо от начала импульса (sweep) до конца импульса:
-     0 = конец импульса, 0.62 = лимитный вход, 1.0 = стоп, -0.27 = тейк.
+  Свеча закрылась со sweep ликвидности (проколола хай/лой окна и вернулась) ->
+  вход по закрытию свечи, SL за экстремумом sweep, TP по выбранному RR (1:1, 1:2, 1:3...).
+  Можно сканировать сразу несколько таймфреймов.
 """
 import os, io, json, csv, time, math, subprocess, traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -24,36 +23,31 @@ RUN_MIN = float(os.environ.get("RUN_MINUTES", "340"))
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 TZ = timezone(timedelta(hours=5))  # Таджикистан
 
-TF_MS = {"5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000}
+TF_MS = {"5m": 300_000, "2h": 7_200_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000}
+FRESH_MS = 300_000  # сигнал только если свеча закрылась не позже 5 мин назад
 
 # ----------------------------------------------------------------- настройки
 DEFAULTS = {
-    "tf": "15m", "top": 100, "min_vol": 5, "dir": "both",
-    "fvg": True, "closeback": True, "liq": 20, "pivot": 3, "age": 30,
-    "bos_win": 10, "confirm": 2, "fib_in": 0.62, "tp_ext": 0.27,
-    "sl_buf": 0.0, "min_leg": 1.0, "expiry": 16, "max_open": 10,
-    "n_fill": True, "n_close": True, "chart": True,
+    "tfs": ["15m"], "top": 100, "min_vol": 5, "dir": "both",
+    "closeback": True, "liq": 20, "rr": 2.0, "sl_buf": 0.05,
+    "min_risk": 0.15, "max_risk": 3.0, "max_open": 15,
+    "n_close": True, "chart": True,
 }
+MULTI = {"tfs"}
 # (key, подпись, варианты, группа)
 SPEC = [
-    ("tf", "Таймфрейм", ["5m", "15m", "30m", "1h", "4h"], "strat"),
+    ("tfs", "Таймфреймы", ["5m", "15m", "30m", "1h", "2h", "4h"], "strat"),
     ("dir", "Направление", ["both", "long", "short"], "strat"),
-    ("fvg", "Требовать FVG", [True, False], "strat"),
+    ("rr", "Тейк (RR)", [1.0, 1.5, 2.0, 3.0, 4.0, 5.0], "strat"),
     ("closeback", "Sweep с возвратом", [True, False], "strat"),
     ("liq", "Окно ликвидности", [10, 20, 30, 50], "strat"),
-    ("pivot", "Пивот (свечей)", [2, 3, 4, 5], "strat"),
-    ("age", "Возраст сетапа", [15, 30, 50, 80], "strat"),
-    ("bos_win", "Окно BOS", [5, 10, 15, 20], "strat"),
-    ("fib_in", "Вход (Фибо)", [0.5, 0.62, 0.705, 0.79], "strat"),
-    ("tp_ext", "Тейк (Фибо)", [0.27, 0.5, 1.0, 1.618], "strat"),
-    ("sl_buf", "Буфер SL %", [0.0, 0.1, 0.2, 0.5], "strat"),
-    ("min_leg", "Мин. импульс %", [0.5, 1.0, 1.5, 2.0, 3.0], "strat"),
+    ("sl_buf", "Буфер SL % за sweep", [0.0, 0.05, 0.1, 0.2, 0.5], "strat"),
+    ("min_risk", "Мин. риск (стоп) %", [0.1, 0.15, 0.3, 0.5, 1.0], "strat"),
+    ("max_risk", "Макс. риск (стоп) %", [1.0, 2.0, 3.0, 5.0, 10.0], "strat"),
     ("top", "Монет в скане", [30, 50, 100, 150, 200], "bot"),
     ("min_vol", "Мин. объём 24ч $M", [1, 5, 20, 50], "bot"),
-    ("expiry", "Жизнь лимитки (свечей)", [8, 16, 24, 48], "bot"),
-    ("max_open", "Макс. активных", [3, 5, 10, 20], "bot"),
+    ("max_open", "Макс. активных", [5, 10, 15, 30], "bot"),
     ("chart", "График в сигнале", [True, False], "bot"),
-    ("n_fill", "Увед. о входе", [True, False], "bot"),
     ("n_close", "Увед. о закрытии", [True, False], "bot"),
 ]
 SPEC_D = {k: (lbl, opts, grp) for k, lbl, opts, grp in SPEC}
@@ -63,10 +57,12 @@ DIR_RU = {"both": "LONG+SHORT", "long": "только LONG", "short": "толь�
 def fval(k, v):
     if isinstance(v, bool):
         return "✅" if v else "❌"
+    if isinstance(v, list):
+        return ", ".join(v)
     if k == "dir":
         return DIR_RU[v]
-    if k == "tp_ext":
-        return f"-{v}"
+    if k == "rr":
+        return f"1:{v:g}"
     return str(v)
 
 
@@ -197,129 +193,77 @@ def universe():
 
 
 # ----------------------------------------------------------------- стратегия
-def pivots(h, l, n):
-    ph, pl = [], []
-    for i in range(n, len(h) - n):
-        if h[i] == max(h[i - n:i + n + 1]) and h[i] > max(h[i - n:i]):
-            ph.append(i)
-        if l[i] == min(l[i - n:i + n + 1]) and l[i] < min(l[i - n:i]):
-            pl.append(i)
-    return ph, pl
-
-
-def detect_long(o, h, l, c, cfg):
-    """Бычий сетап: sweep лоя -> BOS вверх -> лимитка на откате. Короткий ищем зеркалом."""
-    n = len(c)
-    pn, lb = cfg["pivot"], cfg["liq"]
-    if n < lb + pn * 2 + 5:
-        return None
-    ph, _ = pivots(h, l, pn)
-    lo_bound = max(lb + pn, n - 1 - cfg["age"])
-    for s in range(n - 2, lo_bound - 1, -1):
-        ref = min(l[s - lb:s])
-        if not l[s] < ref:                       # 1) sweep ликвидности
-            continue
-        if cfg["closeback"] and not c[s] > ref:
-            continue
-        cand = [p for p in ph if p < s and s - p <= lb]
-        if not cand:
-            continue
-        p = cand[-1]
-        bos = h[p]                               # уровень структуры
-        b = None
-        for k in range(s + 1, min(s + cfg["bos_win"], n - 1) + 1):
-            if c[k] > bos and c[k] > o[k]:       # 2) BOS: закрытие тела выше
-                b = k
-                break
-            if l[k] < l[s]:
-                break
-        if b is None:
-            continue
-        e = max(range(b, n), key=lambda i: h[i])  # конец импульса
-        if e > n - 1 - cfg["confirm"]:
-            continue                              # импульс ещё не завершён
-        fvg = next((k for k in range(s + 2, e + 1) if l[k] > h[k - 2]), None)
-        if cfg["fvg"] and fvg is None:
-            continue
-        low, high = min(l[s:e + 1]), h[e]
-        leg = high - low
-        if leg <= 0 or leg / abs(low) * 100 < cfg["min_leg"]:
-            continue
-        entry = high - cfg["fib_in"] * leg        # 0.62
-        sl = low - abs(low) * cfg["sl_buf"] / 100  # 1.0
-        tp = high + cfg["tp_ext"] * leg           # -0.27
-        if min(l[e + 1:]) <= entry:               # уже исполнилась/устарела
-            continue
-        return dict(s=s, b=b, e=e, fvg=fvg, p=p, ref=ref, bos=bos,
-                    start=low, end=high, entry=entry, sl=sl, tp=tp)
-    return None
-
-
 def detect(df, cfg, direction):
+    """Sweep на последней закрытой свече: вход по её закрытию, SL за экстремумом sweep."""
     o, h, l, c = df["o"], df["h"], df["l"], df["c"]
+    lb = cfg["liq"]
+    n = len(c)
+    if n < lb + 3:
+        return None
+    s = n - 1
+    buf = cfg["sl_buf"] / 100
     if direction == "long":
-        r = detect_long(o, h, l, c, cfg)
-    else:  # зеркалим цену
-        ng = lambda a: [-x for x in a]
-        r = detect_long(ng(o), ng(l), ng(h), ng(c), cfg)
-        if r:
-            for k in ("ref", "bos", "start", "end", "entry", "sl", "tp"):
-                r[k] = -r[k]
-    if r:
-        r["dir"] = direction
-    return r
+        ref = min(l[s - lb:s])
+        if not l[s] < ref or (cfg["closeback"] and not c[s] > ref):
+            return None
+        ext = l[s]
+        sl = ext * (1 - buf)
+        entry = c[s]
+        risk = entry - sl
+    else:
+        ref = max(h[s - lb:s])
+        if not h[s] > ref or (cfg["closeback"] and not c[s] < ref):
+            return None
+        ext = h[s]
+        sl = ext * (1 + buf)
+        entry = c[s]
+        risk = sl - entry
+    if risk <= 0:
+        return None
+    rp = risk / entry * 100
+    if rp < cfg["min_risk"] or rp > cfg["max_risk"]:
+        return None
+    tp = entry + risk * cfg["rr"] if direction == "long" else entry - risk * cfg["rr"]
+    return dict(s=s, ref=ref, ext=ext, entry=entry, sl=sl, tp=tp, dir=direction, risk_pct=rp)
 
 
 # ----------------------------------------------------------------- график
 def make_chart(df, st, sym, tf, cfg):
     n = len(df["c"])
-    a = max(0, st["s"] - 22)
-    xs = range(a, n)
+    a = max(0, n - 1 - cfg["liq"] - 10)
     long = st["dir"] == "long"
     fig, ax = plt.subplots(figsize=(9, 5.6), dpi=110)
     bg = "#0f1419"
     fig.patch.set_facecolor(bg)
     ax.set_facecolor(bg)
-    for i in xs:
+    for i in range(a, n):
         o, h, l, c = df["o"][i], df["h"][i], df["l"][i], df["c"][i]
         col = "#26a69a" if c >= o else "#ef5350"
         ax.vlines(i, l, h, color=col, lw=1)
         ax.add_patch(Rectangle((i - 0.35, min(o, c)), 0.7, max(abs(c - o), 1e-12), color=col))
-    # ликвидность и BOS
-    ax.hlines(st["ref"], max(a, st["s"] - cfg["liq"]), st["s"], colors="#b0bec5", ls=":", lw=1.2)
-    ax.hlines(st["bos"], st["p"], st["b"], colors="#ffb74d", ls="--", lw=1.2)
-    # FVG
-    if st["fvg"] is not None:
-        k = st["fvg"]
-        if long:
-            y0, y1 = df["h"][k - 2], df["l"][k]
-        else:
-            y0, y1 = df["h"][k], df["l"][k - 2]
-        ax.add_patch(Rectangle((k - 2.4, y0), 2.8, y1 - y0, color="#7e57c2", alpha=0.35))
-        ax.text(k - 2.3, y1, "FVG", color="#b39ddb", fontsize=8, va="bottom")
-    # маркеры
-    up = -1 if long else 1
-    ax.annotate("SWEEP", (st["s"], df["l"][st["s"]] if long else df["h"][st["s"]]),
-                xytext=(0, 18 * (-1 if long else 1)), textcoords="offset points",
-                color="#b0bec5", fontsize=8, ha="center",
-                arrowprops=dict(arrowstyle="->", color="#b0bec5"))
-    ax.annotate("BOS", (st["b"], df["c"][st["b"]]), xytext=(0, 18 * (1 if long else -1)),
-                textcoords="offset points", color="#ffb74d", fontsize=8, ha="center",
+    s0 = st["s"]
+    x1 = n + 8
+    ax.hlines(st["ref"], max(a, s0 - cfg["liq"]), s0, colors="#b0bec5", ls=":", lw=1.2)
+    ax.text(max(a, s0 - cfg["liq"]), st["ref"], " ликвидность", color="#b0bec5", fontsize=8,
+            va="top" if long else "bottom")
+    ax.annotate("SWEEP", (s0, st["ext"]), xytext=(0, -22 if long else 22), textcoords="offset points",
+                color="#ffb74d", fontsize=8, ha="center",
                 arrowprops=dict(arrowstyle="->", color="#ffb74d"))
-    # Фибо
-    x1 = n + 6
-    levels = [("0", st["end"], "#90a4ae"), (f"{cfg['fib_in']} ВХОД", st["entry"], "#42a5f5"),
-              ("1.0 SL", st["sl"], "#ef5350"), (f"-{cfg['tp_ext']} TP", st["tp"], "#66bb6a")]
-    for name, y, col in levels:
-        ax.hlines(y, st["s"], x1, colors=col, lw=1.3)
+    ax.add_patch(Rectangle((s0, min(st["entry"], st["sl"])), x1 - s0, abs(st["entry"] - st["sl"]),
+                           color="#ef5350", alpha=0.13))
+    ax.add_patch(Rectangle((s0, min(st["entry"], st["tp"])), x1 - s0, abs(st["entry"] - st["tp"]),
+                           color="#66bb6a", alpha=0.13))
+    for name, y, col in (("ВХОД", st["entry"], "#42a5f5"), ("SL", st["sl"], "#ef5350"),
+                         (f"TP 1:{cfg['rr']:g}", st["tp"], "#66bb6a")):
+        ax.hlines(y, s0, x1, colors=col, lw=1.3)
         ax.text(x1 + 0.3, y, f"{name}  {fp(y)}", color=col, fontsize=8, va="center")
     ax.set_xlim(a - 1, x1 + 14)
-    ys = [st["sl"], st["tp"], st["end"]] + df["l"][a:] + df["h"][a:]
+    ys = [st["sl"], st["tp"]] + df["l"][a:] + df["h"][a:]
     pad = (max(ys) - min(ys)) * 0.06
     ax.set_ylim(min(ys) - pad, max(ys) + pad)
-    ax.set_xticks([i for i in xs if (i - a) % 8 == 0])
-    ax.set_xticklabels([fdt(df["t"][i])[6:] if i < n else "" for i in xs if (i - a) % 8 == 0],
-                       color="#8a96a3", fontsize=7)
+    ticks = [i for i in range(a, n) if (i - a) % 8 == 0]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([fdt(df["t"][i])[6:] for i in ticks], color="#8a96a3", fontsize=7)
     ax.tick_params(axis="y", colors="#8a96a3", labelsize=7)
     for sp in ax.spines.values():
         sp.set_color("#2a3441")
@@ -390,37 +334,30 @@ def closed():
 def signal_text(t):
     long = t["dir"] == "long"
     ic = "🟢" if long else "🔴"
-    sgn = 1 if long else -1
-    risk = abs(t["entry"] - t["sl"])
-    rr = abs(t["tp"] - t["entry"]) / risk if risk else 0
     pc = lambda x: f"{(x / t['entry'] - 1) * 100:+.2f}%"
-    side_liq = "лой" if long else "хай"
-    below = "ниже" if long else "выше"
+    liq = "лой" if long else "хай"
+    side = "ниже" if long else "выше"
     back = "выше" if long else "ниже"
     return (
         f"{ic} <b>{'LONG' if long else 'SHORT'}</b> #{t['id']} · <b>{t['sym']}</b> · {t['tf']}\n"
-        f"📌 Лимитка: <code>{fp(t['entry'])}</code>\n"
+        f"📍 Вход (закрытие свечи): <code>{fp(t['entry'])}</code>\n"
         f"🛑 SL: <code>{fp(t['sl'])}</code> ({pc(t['sl'])})\n"
         f"🎯 TP: <code>{fp(t['tp'])}</code> ({pc(t['tp'])})\n"
-        f"⚖️ RR 1:{rr:.2f}\n\n"
+        f"⚖️ RR 1:{t['rr']:g}\n\n"
         f"<b>Почему вход:</b>\n"
-        f"1️⃣ Sweep: свеча {fdt(t['t_sweep'])} забрала ликвидность — прокол {side_liq}а "
-        f"<code>{fp(t['ref'])}</code> ({below} уровня)"
-        f"{', закрытие ' + back + ' уровня' if t['closeback'] else ''}\n"
-        f"2️⃣ BOS: закрытие тела {back} структуры <code>{fp(t['bos'])}</code>"
-        f"{' + есть FVG' if t['fvg'] else ''}\n"
-        f"3️⃣ Фибо {fp(t['start'])} → {fp(t['end'])}: вход {t['fib_in']}, SL 1.0, TP -{t['tp_ext']}\n"
-        f"⏳ Лимитка живёт {t['expiry']} свечей ({t['tf']})")
+        f"1️⃣ Sweep: свеча {fdt(t['t_sweep'])} проколола {liq} <code>{fp(t['ref'])}</code> "
+        f"(экстремум {side} уровня: <code>{fp(t['ext'])}</code>)"
+        f"{', закрылась ' + back + ' уровня — ликвидность снята' if t['closeback'] else ''}\n"
+        f"2️⃣ Стоп спрятан за экстремум sweep — если его обновят, идея сломана\n"
+        f"3️⃣ Цель по RR 1:{t['rr']:g}")
 
 
-def make_trade(sym, df, st, cfg):
-    tf = cfg["tf"]
-    t = {"id": S["next_id"], "sym": sym, "tf": tf, "dir": st["dir"], "status": "pending",
-         "entry": st["entry"], "sl": st["sl"], "tp": st["tp"], "ref": st["ref"], "bos": st["bos"],
-         "start": st["start"], "end": st["end"], "fvg": st["fvg"] is not None,
-         "closeback": cfg["closeback"], "fib_in": cfg["fib_in"], "tp_ext": cfg["tp_ext"],
-         "expiry": cfg["expiry"], "t_sweep": df["t"][st["s"]], "created": int(time.time() * 1000),
-         "chk": df["t"][-1] + TF_MS[tf], "r": None, "pnl": None}
+def make_trade(sym, tf, df, st, cfg):
+    now = int(time.time() * 1000)
+    t = {"id": S["next_id"], "sym": sym, "tf": tf, "dir": st["dir"], "status": "open",
+         "entry": st["entry"], "sl": st["sl"], "tp": st["tp"], "ref": st["ref"], "ext": st["ext"],
+         "rr": cfg["rr"], "closeback": cfg["closeback"], "t_sweep": df["t"][st["s"]],
+         "created": now, "filled": now, "chk": df["t"][-1] + TF_MS[tf], "r": None, "pnl": None}
     S["next_id"] += 1
     S["trades"].append(t)
     return t
@@ -440,7 +377,7 @@ def advance(t, ot, hh, ll, out):
         filled = ll <= t["entry"] if long else hh >= t["entry"]
         if filled:
             t["status"], t["filled"] = "open", ot
-            if S["settings"]["n_fill"]:
+            if S["settings"].get("n_fill", True):
                 out.append(f"✅ #{t['id']} <b>{t['sym']}</b> {t['dir'].upper()} — лимитка исполнена "
                            f"по <code>{fp(t['entry'])}</code> ({fdt(ot)})")
         else:
@@ -495,37 +432,37 @@ def track():
 
 
 # ----------------------------------------------------------------- скан
-def scan(manual=False):
+def scan(tfs=None, manual=False):
     cfg = S["settings"]
-    tf = cfg["tf"]
+    tfs = tfs or cfg["tfs"]
     dirs = ["long", "short"] if cfg["dir"] == "both" else [cfg["dir"]]
     syms = universe()
-    busy = {t["sym"] for t in active()}
-    limit = min(1000, cfg["liq"] + cfg["age"] + cfg["pivot"] * 2 + 40)
+    busy = {(t["sym"], t["tf"]) for t in active()}
+    jobs = [(sym, tf) for tf in tfs for sym in syms if (sym, tf) not in busy]
+    limit = cfg["liq"] + 10
 
-    def work(sym):
-        if sym in busy:
-            return None
+    def work(job):
+        sym, tf = job
         try:
             df = klines(sym, tf, limit=limit)
-            res = [detect(df, cfg, d) for d in dirs]
-            res = [r for r in res if r]
-            return (sym, df, max(res, key=lambda r: r["s"])) if res else None
+            if not df["t"] or time.time() * 1000 - (df["t"][-1] + TF_MS[tf]) > FRESH_MS:
+                return None  # последняя свеча закрылась слишком давно
+            res = [r for r in (detect(df, cfg, d) for d in dirs) if r]
+            return (sym, tf, df, res[0]) if len(res) == 1 else None
         except Exception:
             return None
 
     with ThreadPoolExecutor(8) as ex:
-        found = [x for x in ex.map(work, syms) if x]
-    found.sort(key=lambda x: -x[2]["e"])
+        found = [x for x in ex.map(work, jobs) if x]
     new = 0
-    for sym, df, st in found:
+    for sym, tf, df, st in found:
         key = f"{sym}|{tf}|{st['dir']}|{df['t'][st['s']]}"
         if key in S["seen"]:
             continue
         if len(active()) >= cfg["max_open"]:
             break
         S["seen"][key] = int(time.time())
-        t = make_trade(sym, df, st, cfg)
+        t = make_trade(sym, tf, df, st, cfg)
         new += 1
         try:
             if cfg["chart"]:
@@ -537,7 +474,8 @@ def scan(manual=False):
     cut = time.time() - 3 * 86400
     S["seen"] = {k: v for k, v in S["seen"].items() if v > cut}
     if manual and owner():
-        send(owner(), f"🔍 Просканировано монет: {len(syms)} · новых сигналов: {new}")
+        send(owner(), f"🔍 Проверено: {len(syms)} монет × {', '.join(tfs)} · новых сигналов: {new}\n"
+                      f"(бот берёт sweep только на свече, закрывшейся за последние 5 минут)")
     return new
 
 
@@ -564,7 +502,7 @@ def stats_text(period):
     opn = len(act) - pend
     skipped = sum(1 for t in S["trades"] if t["status"] in ("cancelled", "expired")
                   and t.get("closed", 0) >= since)
-    txt = f"📊 <b>Статистика · {name}</b>\n\n⏳ Лимиток: {pend} · 📈 Открытых: {opn}\n"
+    txt = f"📊 <b>Статистика · {name}</b>\n\n📈 Открытых сделок: {len(act)}\n"
     if not c:
         return txt + "\nЗакрытых сделок пока нет."
     pf = "∞" if c["pf"] == float("inf") else f"{c['pf']:.2f}"
@@ -577,6 +515,10 @@ def stats_text(period):
         cd = calc([t for t in cl if t["dir"] == d])
         if cd:
             txt += f"\n{ic} {d.upper()}: {cd['n']} сд · WR {cd['wr']:.0f}% · {cd['R']:+.2f}R"
+    for tf in TF_MS:
+        ct = calc([t for t in cl if t["tf"] == tf])
+        if ct:
+            txt += f"\n⏱ {tf}: {ct['n']} сд · WR {ct['wr']:.0f}% · {ct['R']:+.2f}R"
     sy = {}
     for t in cl:
         sy[t["sym"]] = sy.get(t["sym"], 0) + t["r"]
@@ -620,7 +562,8 @@ def open_page():
         txt += "\nСейчас нет."
     for t in act:
         st = "⏳ лимитка" if t["status"] == "pending" else "📈 в позиции"
-        txt += (f"\n#{t['id']} <b>{t['sym']}</b> {t['dir'].upper()} {t['tf']} · {st}\n"
+        rrs = f" · RR 1:{t['rr']:g}" if t.get("rr") else ""
+        txt += (f"\n#{t['id']} <b>{t['sym']}</b> {t['dir'].upper()} {t['tf']} · {st}{rrs}\n"
                 f"   вход {fp(t['entry'])} · SL {fp(t['sl'])} · TP {fp(t['tp'])}\n")
         rows.append([{"text": f"❌ Закрыть #{t['id']}", "callback_data": f"x:{t['id']}"}])
     rows.append([{"text": "🏠 Меню", "callback_data": "m"}])
@@ -630,10 +573,10 @@ def open_page():
 # ----------------------------------------------------------------- меню
 def main_menu():
     c = S["settings"]
-    txt = (f"🤖 <b>Sweep · BOS · Fibo скринер</b>\n\n"
+    txt = (f"🤖 <b>Sweep · RR скринер</b>\n\n"
            f"Автоскан: {'🟢 включён' if S['scan_on'] else '⏸ пауза'}\n"
-           f"TF: {c['tf']} · монет: {c['top']} · {DIR_RU[c['dir']]}\n"
-           f"Вход {c['fib_in']} · SL 1.0 · TP -{c['tp_ext']}\n"
+           f"TF: {', '.join(c['tfs'])} · монет: {c['top']} · {DIR_RU[c['dir']]}\n"
+           f"Вход по закрытию sweep · SL за sweep · TP 1:{c['rr']:g}\n"
            f"Активных сделок: {len(active())}")
     rows = [
         [{"text": "📊 Статистика", "callback_data": "s:all"}, {"text": "📂 Открытые", "callback_data": "o"}],
@@ -660,22 +603,27 @@ def settings_page(group):
 def option_page(key):
     lbl, opts, grp = SPEC_D[key]
     cur = S["settings"][key]
-    txt = f"⚙️ <b>{lbl}</b>\nСейчас: {fval(key, cur)}"
-    btns = [{"text": ("✔ " if o == cur else "") + fval(key, o), "callback_data": f"v:{key}:{i}"}
-            for i, o in enumerate(opts)]
+    if key in MULTI:
+        txt = f"⚙️ <b>{lbl}</b>\nМожно выбрать несколько. Сейчас: {fval(key, cur)}"
+        btns = [{"text": ("✅ " if o in cur else "▫️ ") + str(o), "callback_data": f"t:{key}:{i}"}
+                for i, o in enumerate(opts)]
+    else:
+        txt = f"⚙️ <b>{lbl}</b>\nСейчас: {fval(key, cur)}"
+        btns = [{"text": ("✔ " if o == cur else "") + fval(key, o), "callback_data": f"v:{key}:{i}"}
+                for i, o in enumerate(opts)]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     rows.append([{"text": "◀️ Назад", "callback_data": f"g:{grp}"}])
     return txt, rows
 
 
 ABOUT = ("ℹ️ <b>Стратегия</b>\n\n"
-         "1. <b>Sweep</b> — цена прокалывает значимый хай/лой (окно ликвидности).\n"
-         "2. <b>BOS</b> — в обратную сторону закрытие тела за последним свингом, обычно с FVG.\n"
-         "3. <b>Фибо</b> тянем от начала импульса (sweep) до его конца: 0 → 0.62 → 1.0 → -0.27.\n"
-         "   Лимитка на 0.62, стоп на 1.0, цель -0.27.\n\n"
-         "Бот сканирует закрытые свечи выбранного ТФ, ведёт каждую сделку по минутным свечам "
-         "(если в одной минуте задеты и SL и TP — считается стоп) и считает честную статистику. "
-         "Заявленный в видео winrate надо проверять на своих цифрах.")
+         "1. <b>Sweep</b> — свеча прокалывает хай/лой окна ликвидности и закрывается обратно за уровнем "
+         "(возврат можно отключить).\n"
+         "2. <b>Вход</b> — по закрытию этой свечи: после sweep лоя — LONG, после sweep хая — SHORT.\n"
+         "3. <b>SL</b> — за экстремумом sweep (+ небольшой буфер).\n"
+         "4. <b>TP</b> — по выбранному RR: 1:1, 1:1.5, 1:2, 1:3 и т.д.\n\n"
+         "Таймфреймов можно включить несколько сразу. Сделки ведутся по минутным свечам "
+         "(если в одной минуте задеты и SL и TP — считается стоп). Статистика — честная, без комиссий.")
 
 
 def csv_bytes():
@@ -735,6 +683,19 @@ def on_callback(q):
             _univ["key"] = None
             show(chat, mid, *option_page(k))
             note = "Сохранено"
+        elif d.startswith("t:"):
+            _, k, i = d.split(":")
+            o = SPEC_D[k][1][int(i)]
+            cur = list(S["settings"][k])
+            if o in cur:
+                if len(cur) > 1:
+                    cur.remove(o)
+                else:
+                    note = "Нужен минимум один"
+            else:
+                cur.append(o)
+            S["settings"][k] = [x for x in SPEC_D[k][1] if x in cur]
+            show(chat, mid, *option_page(k))
         elif d == "defq":
             show(chat, mid, "Сбросить все настройки по умолчанию?",
                  [[{"text": "Да", "callback_data": "defy"}, {"text": "Нет", "callback_data": "g:strat"}]])
@@ -777,7 +738,6 @@ def main():
         raise SystemExit("Нет TELEGRAM_TOKEN")
     deadline = time.time() + RUN_MIN * 60
     next_track = 0
-    tfms = lambda: TF_MS[S["settings"]["tf"]]
     while time.time() < deadline:
         try:
             ups = tg("getUpdates", {"offset": S["offset"], "timeout": 5,
@@ -796,10 +756,16 @@ def main():
                 track()
                 next_track = now + 20
             if S["scan_on"] and owner():
-                cur = int(now * 1000) // tfms() * tfms()
-                if cur > S["last_candle"] and now * 1000 >= cur + 4000:
-                    S["last_candle"] = cur
-                    scan()
+                if not isinstance(S["last_candle"], dict):
+                    S["last_candle"] = {}
+                lc, due = S["last_candle"], []
+                for tf in S["settings"]["tfs"]:
+                    cur = int(now * 1000) // TF_MS[tf] * TF_MS[tf]
+                    if cur > lc.get(tf, 0) and now * 1000 >= cur + 4000:
+                        lc[tf] = cur
+                        due.append(tf)
+                if due:
+                    scan(tfs=due)
             maybe_commit()
         except Exception:
             traceback.print_exc()
