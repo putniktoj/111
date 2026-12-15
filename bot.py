@@ -70,7 +70,7 @@ def fval(k, v):
 
 # ----------------------------------------------------------------- состояние
 S = {"settings": dict(DEFAULTS), "owner": None, "trades": [], "seen": {},
-     "offset": 0, "next_id": 1, "scan_on": True, "last_candle": 0, "stats_from": 0}
+     "offset": 0, "next_id": 1, "scan_on": True, "last_candle": 0, "stats_from": {}}
 _last_saved = ""
 _last_commit = 0.0
 _univ = {"t": 0, "key": None, "syms": []}
@@ -512,11 +512,18 @@ def calc(trs):
             "pf": (gw / gl) if gl else float("inf"), "pnl": sum(t["pnl"] for t in trs)}
 
 
+def resets():
+    d = S.get("stats_from")
+    if not isinstance(d, dict):
+        d = S["stats_from"] = {}
+    return d
+
+
 def stats_text(period):
     now = time.time() * 1000
     since = {"today": now - 86400_000, "7d": now - 7 * 86400_000, "all": 0}[period]
     name = {"today": "24 часа", "7d": "7 дней", "all": "всё время"}[period]
-    reset_ts = S.get("stats_from", 0)
+    reset_ts = resets().get(period, 0) if period != "all" else 0
     since = max(since, reset_ts)
     cl = [t for t in closed() if t["closed"] >= since]
     c = calc(cl)
@@ -540,11 +547,11 @@ def stats_text(period):
     for d, ic in (("long", "🟢"), ("short", "🔴")):
         cd = calc([t for t in cl if t["dir"] == d])
         if cd:
-            txt += f"\n{ic} {d.upper()}: {cd['n']} сд · WR {cd['wr']:.0f}% · {cd['R']:+.2f}R"
+            txt += f"\n{ic} {d.upper()}: {cd['n']} сд · WR {cd['wr']:.0f}% · {cd['R']:+.2f}R ({cd['pnl']:+.2f}%)"
     for tf in TF_MS:
         ct = calc([t for t in cl if t["tf"] == tf])
         if ct:
-            txt += f"\n⏱ {tf}: {ct['n']} сд · WR {ct['wr']:.0f}% · {ct['R']:+.2f}R"
+            txt += f"\n⏱ {tf}: {ct['n']} сд · WR {ct['wr']:.0f}% · {ct['R']:+.2f}R ({ct['pnl']:+.2f}%)"
     sy = {}
     for t in cl:
         sy[t["sym"]] = sy.get(t["sym"], 0) + t["r"]
@@ -558,7 +565,8 @@ def stats_text(period):
 def stats_rows(p):
     return [[{"text": ("• " if p == k else "") + n, "callback_data": f"s:{k}"}
              for k, n in (("today", "24ч"), ("7d", "7д"), ("all", "Всё"))],
-            [{"text": "🔄 Сбросить статистику", "callback_data": f"rq:{p}"}],
+            *([[{"text": f"🔄 Сбросить статистику за {'24ч' if p == 'today' else '7д'}",
+                 "callback_data": f"rq:{p}"}]] if p in ("today", "7d") else []),
             [{"text": "🏠 Меню", "callback_data": "m"}]]
 
 
@@ -699,15 +707,20 @@ def on_callback(q):
             show(chat, mid, stats_text(p), stats_rows(p))
         elif d.startswith("rq:"):
             p = d[3:]
-            show(chat, mid, "🔄 <b>Сбросить статистику?</b>\n\nСчётчики (сделки, winrate, R, профит-фактор) "
-                 "начнутся с нуля.\nНе изменятся: стратегия и настройки, история сделок, открытые сделки.",
-                 [[{"text": "✅ Да, сбросить", "callback_data": f"ry:{p}"},
-                   {"text": "↩️ Отмена", "callback_data": f"s:{p}"}]])
+            if p not in ("today", "7d"):
+                show(chat, mid, stats_text("all"), stats_rows("all"))
+            else:
+                nm = "24 часа" if p == "today" else "7 дней"
+                show(chat, mid, f"🔄 <b>Сбросить статистику за {nm}?</b>\n\nОбнулится только этот период. "
+                     "Другие периоды, стратегия и настройки, история и открытые сделки не меняются.",
+                     [[{"text": "✅ Да, сбросить", "callback_data": f"ry:{p}"},
+                       {"text": "↩️ Отмена", "callback_data": f"s:{p}"}]])
         elif d.startswith("ry:"):
             p = d[3:]
-            S["stats_from"] = int(time.time() * 1000)
+            if p in ("today", "7d"):
+                resets()[p] = int(time.time() * 1000)
+                note = "Статистика сброшена"
             show(chat, mid, stats_text(p), stats_rows(p))
-            note = "Статистика сброшена"
         elif d == "o":
             show(chat, mid, *open_page())
         elif d.startswith("h:"):
