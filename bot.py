@@ -70,7 +70,7 @@ def fval(k, v):
 
 # ----------------------------------------------------------------- состояние
 S = {"settings": dict(DEFAULTS), "owner": None, "trades": [], "seen": {},
-     "offset": 0, "next_id": 1, "scan_on": True, "last_candle": 0}
+     "offset": 0, "next_id": 1, "scan_on": True, "last_candle": 0, "stats_from": 0}
 _last_saved = ""
 _last_commit = 0.0
 _univ = {"t": 0, "key": None, "syms": []}
@@ -516,6 +516,8 @@ def stats_text(period):
     now = time.time() * 1000
     since = {"today": now - 86400_000, "7d": now - 7 * 86400_000, "all": 0}[period]
     name = {"today": "24 часа", "7d": "7 дней", "all": "всё время"}[period]
+    reset_ts = S.get("stats_from", 0)
+    since = max(since, reset_ts)
     cl = [t for t in closed() if t["closed"] >= since]
     c = calc(cl)
     act = active()
@@ -523,7 +525,10 @@ def stats_text(period):
     opn = len(act) - pend
     skipped = sum(1 for t in S["trades"] if t["status"] in ("cancelled", "expired")
                   and t.get("closed", 0) >= since)
-    txt = f"📊 <b>Статистика · {name}</b>\n\n📈 Открытых сделок: {len(act)}\n"
+    txt = f"📊 <b>Статистика · {name}</b>\n"
+    if reset_ts:
+        txt += f"🔄 с момента сброса: {fdt(reset_ts)}\n"
+    txt += f"\n📈 Открытых сделок: {len(act)}\n"
     if not c:
         return txt + "\nЗакрытых сделок пока нет."
     pf = "∞" if c["pf"] == float("inf") else f"{c['pf']:.2f}"
@@ -548,6 +553,13 @@ def stats_text(period):
         txt += "\n\n🏅 Лучшие: " + ", ".join(f"{s} {r:+.1f}R" for s, r in best[:3])
         txt += "\n💀 Худшие: " + ", ".join(f"{s} {r:+.1f}R" for s, r in best[::-1][:3])
     return txt
+
+
+def stats_rows(p):
+    return [[{"text": ("• " if p == k else "") + n, "callback_data": f"s:{k}"}
+             for k, n in (("today", "24ч"), ("7d", "7д"), ("all", "Всё"))],
+            [{"text": "🔄 Сбросить статистику", "callback_data": f"rq:{p}"}],
+            [{"text": "🏠 Меню", "callback_data": "m"}]]
 
 
 def hist_page(page):
@@ -684,10 +696,18 @@ def on_callback(q):
             show(chat, mid, *main_menu())
         elif d.startswith("s:"):
             p = d[2:]
-            rows = [[{"text": ("• " if p == k else "") + n, "callback_data": f"s:{k}"}
-                     for k, n in (("today", "24ч"), ("7d", "7д"), ("all", "Всё"))],
-                    [{"text": "🏠 Меню", "callback_data": "m"}]]
-            show(chat, mid, stats_text(p), rows)
+            show(chat, mid, stats_text(p), stats_rows(p))
+        elif d.startswith("rq:"):
+            p = d[3:]
+            show(chat, mid, "🔄 <b>Сбросить статистику?</b>\n\nСчётчики (сделки, winrate, R, профит-фактор) "
+                 "начнутся с нуля.\nНе изменятся: стратегия и настройки, история сделок, открытые сделки.",
+                 [[{"text": "✅ Да, сбросить", "callback_data": f"ry:{p}"},
+                   {"text": "↩️ Отмена", "callback_data": f"s:{p}"}]])
+        elif d.startswith("ry:"):
+            p = d[3:]
+            S["stats_from"] = int(time.time() * 1000)
+            show(chat, mid, stats_text(p), stats_rows(p))
+            note = "Статистика сброшена"
         elif d == "o":
             show(chat, mid, *open_page())
         elif d.startswith("h:"):
