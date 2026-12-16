@@ -44,6 +44,7 @@ DEFAULTS = {
     "trend": "with*", "trend_ema": 50, "min_room": 1.0,
     "top": 100, "min_vol": 5, "max_open": 15, "expiry": 6,
     "chart": True, "n_close": True, "n_fill": True, "bt_coins": 20,
+    "tz": False,  # цель-зона (тумблер в главном меню)
 }
 MULTI = {"tfs", "levels"}
 # (key, подпись, варианты, группа)
@@ -354,6 +355,8 @@ def from_long(st, dr):
     for k in ("ref", "ext", "sl", "entry", "tp", "c_sw"):
         if k in st:
             st[k] = -st[k]
+    if "tz_lo" in st:
+        st["tz_lo"], st["tz_hi"] = -st["tz_hi"], -st["tz_lo"]
     return st
 
 
@@ -461,6 +464,57 @@ def room_r(d, s, pv, ex, entry, risk, cfg):
     return None if best is None else (best - entry) / risk
 
 
+TZ_LO, TZ_HI = 0.8, 1.5   # «зона тейка»: от 80% до 150% пути entry -> TP
+TZ_NAME = {  # (для LONG, для SHORT)
+    "eqh": ("равные хаи", "равные лои"), "range": ("максимум диапазона", "минимум диапазона"),
+    "pdh": ("хай вчерашнего дня", "лой вчерашнего дня"),
+    "pwh": ("хай прошлой недели", "лой прошлой недели"),
+    "fvg": ("имбаланс (FVG) выше", "имбаланс (FVG) ниже"),
+}
+
+
+def target_zone(d, s, pv, ex, entry, tp, cfg):
+    """Значимая зона, к которой тянется цена, в области тейка (LONG-пространство).
+    Это внешняя ликвидность выше (равные хаи, хай дня/недели, максимум диапазона)
+    или нечищенный медвежий FVG (цена возвращается закрыть имбаланс). Зона должна быть
+    нетронутой: уровень не снят, цена в FVG ещё не заходила."""
+    h, l, t = d["h"], d["l"], d["t"]
+    ph, _, _, nxh = pv
+    pn, back, tol = cfg["pivot"], cfg["lvl_back"], cfg["eq_tol"] / 100
+    dist = tp - entry
+    lo_a, hi_a = entry + TZ_LO * dist, entry + TZ_HI * dist
+    zones = []  # (ранг, тип, низ, верх)
+    win = ph[bisect_left(ph, s - back):bisect_right(ph, s - pn)]
+    for p in win:
+        pr = h[p]
+        if nxh[p] <= s:
+            continue  # уровень уже снят
+        if sum(1 for q in win if pr - abs(pr) * tol <= h[q] <= pr) >= 2:
+            zones.append((3, "eqh", pr, pr))
+    m = max(range(max(0, s - back), s + 1), key=lambda i: h[i])
+    if m in win and nxh[m] > s:
+        zones.append((2, "range", h[m], h[m]))
+    for key, rank in (("pdh", 4), ("pwh", 5)):
+        v = ex.get(key)
+        if v:
+            start = t[s] // DAY * DAY if key == "pdh" else ((t[s] // DAY - 4) // 7 * 7 + 4) * DAY
+            if max(h[bisect_left(t, start):s + 1]) <= v:
+                zones.append((rank, key, v, v))
+    k0 = max(0, s - 20)
+    avg = sum(h[i] - l[i] for i in range(k0, s + 1)) / (s + 1 - k0)
+    for k in range(max(2, s - back), s):
+        if h[k] < l[k - 2]:  # медвежий FVG: цена ушла вниз, оставив дыру выше
+            b, top = h[k], l[k - 2]
+            if top - b < 0.5 * avg or max(h[k + 1:s + 1]) >= b:
+                continue  # слишком мелкий или цена уже заходила в зону
+            zones.append((1, "fvg", b, top))
+    cand = [z for z in zones if z[3] >= lo_a and z[2] <= hi_a]
+    if not cand:
+        return None
+    z = max(cand, key=lambda z: (z[0], -abs((z[2] + z[3]) / 2 - tp)))
+    return {"tz_kind": z[1], "tz_lo": z[2], "tz_hi": z[3]}
+
+
 def finish(d, s, st, pv, ex, cfg, entry):
     risk = entry - st["sl"]
     if risk <= 0:
@@ -473,6 +527,11 @@ def finish(d, s, st, pv, ex, cfg, entry):
         return None
     out = dict(st)
     out.update(entry=entry, tp=entry + risk * cfg["rr"], risk_pct=rp, room=room, confirm=False)
+    if cfg.get("tz"):
+        z = target_zone(d, s, pv, ex, entry, out["tp"], cfg)
+        if not z:
+            return None  # в зоне тейка нет значимой цели — сделку не берём
+        out.update(z)
     return out
 
 
@@ -531,12 +590,23 @@ def make_chart(df, st, sym, tf, cfg, pending=False):
                            color="#ef5350", alpha=0.13))
     ax.add_patch(Rectangle((x0, min(st["entry"], st["tp"])), x1 - x0, abs(st["entry"] - st["tp"]),
                            color="#66bb6a", alpha=0.13))
+    if st.get("tz_kind"):
+        zl, zh = st["tz_lo"], st["tz_hi"]
+        zn = TZ_NAME[st["tz_kind"]][0 if long else 1]
+        if zl == zh:
+            ax.hlines(zl, x0, x1, colors="#ab47bc", ls="--", lw=1.4)
+        else:
+            ax.add_patch(Rectangle((x0, zl), x1 - x0, zh - zl, color="#ab47bc", alpha=0.28))
+        ax.text(x0 + 0.3, zh if zl == zh else (zh if long else zl), f" 🧲 {zn}".replace("🧲", "▲" if long else "▼"),
+                color="#ce93d8", fontsize=8, va="bottom" if long else "top")
     for name, y, col in (("ЛИМИТКА" if pending else "ВХОД", st["entry"], "#42a5f5"),
                          ("SL", st["sl"], "#ef5350"), (f"TP 1:{cfg['rr']:g}", st["tp"], "#66bb6a")):
         ax.hlines(y, x0, x1, colors=col, lw=1.3)
         ax.text(x1 + 0.3, y, f"{name}  {fp(y)}", color=col, fontsize=8, va="center")
     ax.set_xlim(a - 1, x1 + 14)
     ys = [st["sl"], st["tp"]] + df["l"][a:] + df["h"][a:]
+    if st.get("tz_kind"):
+        ys += [st["tz_lo"], st["tz_hi"]]
     pad = (max(ys) - min(ys)) * 0.06
     ax.set_ylim(min(ys) - pad, max(ys) + pad)
     ticks = [i for i in range(a, n) if (i - a) % 8 == 0]
@@ -654,6 +724,10 @@ def signal_text(t):
         f"4️⃣ Тренд: {t.get('trend', '-')}")
     if t.get("room") is not None:
         txt += f"\n5️⃣ До ближайшей ликвидности ≈ {t['room']:.1f}R"
+    if t.get("tz_kind"):
+        zn = TZ_NAME[t["tz_kind"]][0 if long else 1]
+        rng = fp(t["tz_lo"]) if t["tz_lo"] == t["tz_hi"] else f"{fp(t['tz_lo'])} – {fp(t['tz_hi'])}"
+        txt += f"\n🧲 Цель-зона: {zn} <code>{rng}</code> — цена тянется сюда"
     if pend:
         txt += f"\n⏳ Лимитка живёт {t['expiry']} свечей ({t['tf']})"
     if t.get("be_at"):
@@ -672,6 +746,8 @@ def make_trade(sym, tf, df, so, cfg, pending, trend_txt):
          "risk_pct": so["risk_pct"], "trend": trend_txt, "entry_mode": cfg["entry"],
          "expiry": cfg["expiry"], "be_at": cfg["be_at"],
          "created": now, "chk": df["t"][-1] + TF_MS[tf], "r": None, "pnl": None}
+    if so.get("tz_kind"):
+        t.update(tz_kind=so["tz_kind"], tz_lo=so["tz_lo"], tz_hi=so["tz_hi"])
     if not pending:
         t["filled"] = now
     S["next_id"] += 1
@@ -775,7 +851,7 @@ def fresh(df, tf):
 
 
 def get_ex(sym, df, cfg):
-    if {"day", "week"} & set(cfg["levels"]):
+    if {"day", "week"} & set(cfg["levels"]) or cfg.get("tz"):
         dm, wm = get_dw(sym)
         return dw_levels(dm, wm, df["t"][-1])
     return {}
@@ -917,61 +993,72 @@ def bt_trend_ok(htf, hms, t_close, dr, ltype, cfg):
     return cs[i] > em[i] if dr == "long" else cs[i] < em[i]
 
 
+def bt_one(sym, cfg, dirs, need_dw):
+    """Бэктест одной монеты. Возвращает (сделки, были_ли_данные)."""
+    rows, ok = [], False
+    try:
+        dm = wm = None
+        if need_dw:
+            span = max(1000 * TF_MS[tf] for tf in cfg["tfs"]) // DAY
+            d1 = klines(sym, "1d", limit=min(500, span + 10))
+            w1 = klines(sym, "1w", limit=min(100, span // 7 + 4))
+            dm = dict(zip(d1["t"], zip(d1["h"], d1["l"])))
+            wm = dict(zip(w1["t"], zip(w1["h"], w1["l"])))
+        for tf in cfg["tfs"]:
+            df = klines(sym, tf, limit=1000)
+            n = len(df["t"])
+            if n < cfg["lvl_back"] + 80:
+                continue
+            ok = True
+            htf = None
+            if cfg["trend"] != "off":
+                hl = min(1000, int(1000 * TF_MS[tf] / HTF_MS[HTF[tf]]) + cfg["trend_ema"] * 2 + 20)
+                hk = klines(sym, HTF[tf], limit=hl)
+                htf = (hk["t"], hk["c"], ema_series(hk["c"], cfg["trend_ema"]))
+            for dr in dirs:
+                dd = to_long(df, dr)
+                pv = make_pv(dd, cfg["pivot"])
+                busy = -1
+                for s in range(max(cfg["lvl_back"], 60), n - 1):
+                    if s <= busy:
+                        continue
+                    ex = ex_long(dw_levels(dm, wm, df["t"][s]), dr) if dm is not None else {}
+                    st = analyze(dd, s, pv, ex, cfg)
+                    if not st or not bt_trend_ok(htf, HTF_MS[HTF[tf]], df["t"][s] + TF_MS[tf],
+                                                 dr, st["ltype"], cfg):
+                        continue
+                    if st.get("confirm"):
+                        k = s + 1
+                        if k >= n - 1:
+                            continue
+                        ex2 = ex_long(dw_levels(dm, wm, df["t"][k]), dr) if dm is not None else {}
+                        st2 = confirm_long(dd, k, {**st, "s": s}, pv, ex2, cfg)
+                        busy = k
+                        if not st2:
+                            continue
+                        status, r, end = sim_long(dd, k + 1, st2, cfg, False)
+                    else:
+                        st2 = st
+                        pend = cfg["entry"] == "mid" and st2["entry"] < dd["c"][s] - 1e-12
+                        status, r, end = sim_long(dd, s + 1, st2, cfg, pend)
+                    busy = end
+                    if status in ("cancel", "open"):
+                        continue
+                    rows.append({"tf": tf, "dir": dr, "ltype": st["ltype"], "status": status,
+                                 "r": r, "pnl": r * st2["risk_pct"]})
+    except Exception:
+        traceback.print_exc()
+    return rows, ok
+
+
 def backtest_rows(cfg, syms):
+    """Монеты грузятся параллельно (4 потока): вся задержка — в сетевых запросах."""
     dirs = ["long", "short"] if cfg["dir"] == "both" else [cfg["dir"]]
-    rows, tested = [], set()
-    need_dw = bool({"day", "week"} & set(cfg["levels"]))
-    for sym in syms:
-        try:
-            dm = wm = None
-            if need_dw:
-                d1, w1 = klines(sym, "1d", limit=500), klines(sym, "1w", limit=100)
-                dm = dict(zip(d1["t"], zip(d1["h"], d1["l"])))
-                wm = dict(zip(w1["t"], zip(w1["h"], w1["l"])))
-            for tf in cfg["tfs"]:
-                df = klines(sym, tf, limit=1000)
-                n = len(df["t"])
-                if n < cfg["lvl_back"] + 80:
-                    continue
-                tested.add(sym)
-                htf = None
-                if cfg["trend"] != "off":
-                    hk = klines(sym, HTF[tf], limit=1000)
-                    htf = (hk["t"], hk["c"], ema_series(hk["c"], cfg["trend_ema"]))
-                for dr in dirs:
-                    dd = to_long(df, dr)
-                    pv = make_pv(dd, cfg["pivot"])
-                    busy = -1
-                    for s in range(max(cfg["lvl_back"], 60), n - 1):
-                        if s <= busy:
-                            continue
-                        ex = ex_long(dw_levels(dm, wm, df["t"][s]), dr) if dm is not None else {}
-                        st = analyze(dd, s, pv, ex, cfg)
-                        if not st or not bt_trend_ok(htf, HTF_MS[HTF[tf]], df["t"][s] + TF_MS[tf],
-                                                     dr, st["ltype"], cfg):
-                            continue
-                        if st.get("confirm"):
-                            k = s + 1
-                            if k >= n - 1:
-                                continue
-                            ex2 = ex_long(dw_levels(dm, wm, df["t"][k]), dr) if dm is not None else {}
-                            st2 = confirm_long(dd, k, {**st, "s": s}, pv, ex2, cfg)
-                            busy = k
-                            if not st2:
-                                continue
-                            status, r, end = sim_long(dd, k + 1, st2, cfg, False)
-                        else:
-                            st2 = st
-                            pend = cfg["entry"] == "mid" and st2["entry"] < dd["c"][s] - 1e-12
-                            status, r, end = sim_long(dd, s + 1, st2, cfg, pend)
-                        busy = end
-                        if status in ("cancel", "open"):
-                            continue
-                        rows.append({"tf": tf, "dir": dr, "ltype": st["ltype"], "status": status,
-                                     "r": r, "pnl": r * st2["risk_pct"]})
-        except Exception:
-            traceback.print_exc()
-    return rows, len(tested)
+    need_dw = bool({"day", "week"} & set(cfg["levels"])) or bool(cfg.get("tz"))
+    with ThreadPoolExecutor(4) as pool:
+        res = list(pool.map(lambda sy: bt_one(sy, cfg, dirs, need_dw), syms))
+    rows = [r for rs, _ in res for r in rs]
+    return rows, sum(1 for _, ok in res if ok)
 
 
 def bt_line(c):
@@ -989,7 +1076,8 @@ def backtest_run(chat):
         head = (f"🧪 <b>Бэктест</b> · монет: {tested} из {len(syms)} (запрошено: {cfg['bt_coins']}) · "
                 f"история: {days}\n"
                 f"RR 1:{cfg['rr']:g} · вход: {fval('entry', cfg['entry'])} · "
-                f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}\n")
+                f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}"
+                f"{' · цель-зона: вкл' if cfg.get('tz') else ''}\n")
         c = calc(rows)
         if not c:
             send(chat, head + "\nСигналов на истории не найдено — ослабь фильтры.")
@@ -1022,7 +1110,7 @@ def start_backtest(chat):
         send(chat, "🧪 Бэктест уже идёт, подожди результат.")
         return
     _bt_running = True
-    send(chat, "🧪 Бэктест запущен с текущими настройками. Обычно 1–3 минуты, бот при этом работает как обычно.")
+    send(chat, "🧪 Бэктест запущен с текущими настройками. Обычно 1–2 минуты, бот при этом работает как обычно.")
     threading.Thread(target=backtest_run, args=(chat,), daemon=True).start()
 
 
@@ -1180,12 +1268,14 @@ def main_menu():
            f"TF: {', '.join(c['tfs'])} · монет: {c['top']} · {DIR_RU[c['dir']]}\n"
            f"Уровни: {fval('levels', c['levels'])}\n"
            f"Вход: {fval('entry', c['entry'])} · SL за sweep · TP 1:{c['rr']:g}\n"
+           f"Цель-зона: {'🟢 включена' if c.get('tz') else '⚪ выключена'}\n"
            f"Активных сделок: {len(active())}")
     rows = [
         [{"text": "📊 Статистика", "callback_data": "s:all"}, {"text": "📂 Открытые", "callback_data": "o"}],
         [{"text": "📜 История", "callback_data": "h:0"}, {"text": "⚙️ Настройки", "callback_data": "g:strat"}],
         [{"text": "🔍 Скан сейчас", "callback_data": "scan"},
          {"text": "⏸ Пауза" if S["scan_on"] else "▶️ Включить", "callback_data": "tog"}],
+        [{"text": "🎯 Цель-зона: " + ("✅ ВКЛ" if c.get("tz") else "❌ ВЫКЛ"), "callback_data": "tz"}],
         [{"text": "🧪 Бэктест", "callback_data": "bt"}, {"text": "ℹ️ О стратегии", "callback_data": "about"}],
     ]
     return txt, rows
@@ -1228,7 +1318,10 @@ ABOUT = ("ℹ️ <b>Стратегия</b>\n\n"
          "3. <b>Вход</b> — по закрытию, лимитка на 50% свечи или после подтверждающей свечи.\n"
          "4. <b>SL</b> — строго за экстремумом свечи sweep. <b>TP</b> — по RR. "
          "Опционально безубыток после +1R/+1.5R.\n"
-         "5. <b>Фильтры</b> — тренд старшего ТФ (EMA) и место до ближайшей ликвидности.\n\n"
+         "5. <b>Фильтры</b> — тренд старшего ТФ (EMA) и место до ближайшей ликвидности.\n"
+         "6. <b>Цель-зона</b> (кнопка в меню) — в области тейка (80–150% пути до TP) должна быть значимая "
+         "цель: равные хаи/лои, хай/лой дня или недели, максимум диапазона либо нечищенный FVG. "
+         "Нет цели — сделку не берём.\n\n"
          "Кнопка «Бэктест» прогоняет текущие настройки по истории Binance. Сделки ведутся по минутным "
          "свечам (если в одной минуте задеты и SL и TP — считается стоп).")
 
@@ -1323,10 +1416,16 @@ def on_callback(q):
             show(chat, mid, "Сбросить все настройки по умолчанию?",
                  [[{"text": "Да", "callback_data": "defy"}, {"text": "Нет", "callback_data": "g:strat"}]])
         elif d == "defy":
+            keep_tz = S["settings"].get("tz", False)
             S["settings"] = dict(DEFAULTS)
+            S["settings"]["tz"] = keep_tz
             _univ["key"] = None
             show(chat, mid, *settings_page("strat"))
             note = "Сброшено"
+        elif d == "tz":
+            S["settings"]["tz"] = not S["settings"].get("tz", False)
+            note = "Цель-зона включена" if S["settings"]["tz"] else "Цель-зона выключена"
+            show(chat, mid, *main_menu())
         elif d == "tog":
             S["scan_on"] = not S["scan_on"]
             show(chat, mid, *main_menu())
