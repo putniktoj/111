@@ -230,23 +230,38 @@ def klines(sym, tf, limit=300, start=None):
 STABLE = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "EUR", "AEUR", "USDE", "XUSD", "PYUSD", "USD1", "UST"}
 
 
-def universe_all():
-    """Все USDT-пары с объёмом >= порога, по убыванию объёма (кэш на час)."""
-    cfg = S["settings"]
-    if _univ["key"] == cfg["min_vol"] and time.time() - _univ["t"] < 3600:
-        return _univ["syms"]
+def fetch_universe(min_vol_m):
+    """Все USDT-пары с объёмом >= порога ($M за 24ч), по убыванию объёма."""
     out = []
     for x in bget("/api/v3/ticker/24hr"):
         s = x["symbol"]
         if not s.endswith("USDT") or s[:-4] in STABLE:
             continue
         qv = float(x["quoteVolume"])
-        if qv >= cfg["min_vol"] * 1e6:
+        if qv >= min_vol_m * 1e6:
             out.append((qv, s))
     out.sort(reverse=True)
-    syms = [s for _, s in out]
+    return [s for _, s in out]
+
+
+def universe_all():
+    """Список для живого сканера (с учётом «Мин. объём»), кэш на час."""
+    cfg = S["settings"]
+    if _univ["key"] == cfg["min_vol"] and time.time() - _univ["t"] < 3600:
+        return _univ["syms"]
+    syms = fetch_universe(cfg["min_vol"])
     _univ.update(t=time.time(), key=cfg["min_vol"], syms=syms)
     return syms
+
+
+_bt_univ = {"t": 0, "syms": []}
+
+
+def bt_universe(n):
+    """Монеты для бэктеста: просто топ-N по объёму, без порога «Мин. объём»."""
+    if time.time() - _bt_univ["t"] > 3600 or len(_bt_univ["syms"]) < n:
+        _bt_univ.update(t=time.time(), syms=fetch_universe(0))
+    return _bt_univ["syms"][:n]
 
 
 def universe():
@@ -968,10 +983,10 @@ def backtest_run(chat):
     global _bt_running
     try:
         cfg = dict(S["settings"])
-        syms = universe_all()[:cfg["bt_coins"]]
+        syms = bt_universe(cfg["bt_coins"])
         rows, tested = backtest_rows(cfg, syms)
         days = ", ".join(f"{tf}≈{1000 * TF_MS[tf] / DAY:.0f}д" for tf in cfg["tfs"])
-        head = (f"🧪 <b>Бэктест</b> · монет: {tested} из {len(syms)} (выбрано в настройках: {cfg['bt_coins']}) · "
+        head = (f"🧪 <b>Бэктест</b> · монет: {tested} из {len(syms)} (запрошено: {cfg['bt_coins']}) · "
                 f"история: {days}\n"
                 f"RR 1:{cfg['rr']:g} · вход: {fval('entry', cfg['entry'])} · "
                 f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}\n")
