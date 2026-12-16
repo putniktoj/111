@@ -69,14 +69,14 @@ SPEC = [
     ("trend", "Фильтр тренда", ["off", "with", "with*"], "filt"),
     ("trend_ema", "EMA тренда", [20, 50, 100], "filt"),
     ("min_room", "Мин. место до уровня", [0, 1.0, 1.5, 2.0], "filt"),
-    ("top", "Монет в скане", [30, 50, 100, 150, 200], "bot"),
+    ("top", "Монет в живом сканере", [30, 50, 100, 150, 200], "bot"),
     ("min_vol", "Мин. объём 24ч $M", [1, 5, 20, 50], "bot"),
     ("max_open", "Макс. активных", [5, 10, 15, 30], "bot"),
     ("expiry", "Жизнь лимитки (свечей)", [3, 6, 12, 24], "bot"),
     ("chart", "График в сигнале", [True, False], "bot"),
     ("n_close", "Увед. о закрытии", [True, False], "bot"),
     ("n_fill", "Увед. об исполнении", [True, False], "bot"),
-    ("bt_coins", "Монет в бэктесте", [10, 20, 30, 50], "bot"),
+    ("bt_coins", "Монет в бэктесте", [10, 20, 30, 50, 100], "bot"),
 ]
 SPEC_D = {k: (lbl, opts, grp) for k, lbl, opts, grp in SPEC}
 GROUPS = {"strat": "📐 Основное", "lvl": "🧱 Уровни", "filt": "🔎 Фильтры", "bot": "🤖 Бот"}
@@ -168,6 +168,12 @@ def maybe_commit(force=False):
         traceback.print_exc()
 
 
+def request_commit():
+    """Следующая итерация цикла сохранит state.json сразу, а не через 3 минуты."""
+    global _last_commit
+    _last_commit = 0.0
+
+
 def owner():
     if ENV_CHAT:
         return int(ENV_CHAT)
@@ -224,10 +230,10 @@ def klines(sym, tf, limit=300, start=None):
 STABLE = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "EUR", "AEUR", "USDE", "XUSD", "PYUSD", "USD1", "UST"}
 
 
-def universe():
+def universe_all():
+    """Все USDT-пары с объёмом >= порога, по убыванию объёма (кэш на час)."""
     cfg = S["settings"]
-    key = (cfg["top"], cfg["min_vol"])
-    if _univ["key"] == key and time.time() - _univ["t"] < 3600:
+    if _univ["key"] == cfg["min_vol"] and time.time() - _univ["t"] < 3600:
         return _univ["syms"]
     out = []
     for x in bget("/api/v3/ticker/24hr"):
@@ -238,9 +244,14 @@ def universe():
         if qv >= cfg["min_vol"] * 1e6:
             out.append((qv, s))
     out.sort(reverse=True)
-    syms = [s for _, s in out[:cfg["top"]]]
-    _univ.update(t=time.time(), key=key, syms=syms)
+    syms = [s for _, s in out]
+    _univ.update(t=time.time(), key=cfg["min_vol"], syms=syms)
     return syms
+
+
+def universe():
+    """Монеты для живого сканера: топ по объёму, размер задаёт «Монет в сканере»."""
+    return universe_all()[:S["settings"]["top"]]
 
 
 # ----------------------------------------------------------------- дневные/недельные уровни, тренд
@@ -893,7 +904,7 @@ def bt_trend_ok(htf, hms, t_close, dr, ltype, cfg):
 
 def backtest_rows(cfg, syms):
     dirs = ["long", "short"] if cfg["dir"] == "both" else [cfg["dir"]]
-    rows = []
+    rows, tested = [], set()
     need_dw = bool({"day", "week"} & set(cfg["levels"]))
     for sym in syms:
         try:
@@ -907,6 +918,7 @@ def backtest_rows(cfg, syms):
                 n = len(df["t"])
                 if n < cfg["lvl_back"] + 80:
                     continue
+                tested.add(sym)
                 htf = None
                 if cfg["trend"] != "off":
                     hk = klines(sym, HTF[tf], limit=1000)
@@ -944,7 +956,7 @@ def backtest_rows(cfg, syms):
                                      "r": r, "pnl": r * st2["risk_pct"]})
         except Exception:
             traceback.print_exc()
-    return rows
+    return rows, len(tested)
 
 
 def bt_line(c):
@@ -956,10 +968,11 @@ def backtest_run(chat):
     global _bt_running
     try:
         cfg = dict(S["settings"])
-        syms = universe()[:cfg["bt_coins"]]
-        rows = backtest_rows(cfg, syms)
+        syms = universe_all()[:cfg["bt_coins"]]
+        rows, tested = backtest_rows(cfg, syms)
         days = ", ".join(f"{tf}≈{1000 * TF_MS[tf] / DAY:.0f}д" for tf in cfg["tfs"])
-        head = (f"🧪 <b>Бэктест</b> · {len(syms)} монет · история: {days}\n"
+        head = (f"🧪 <b>Бэктест</b> · монет: {tested} из {len(syms)} (выбрано в настройках: {cfg['bt_coins']}) · "
+                f"история: {days}\n"
                 f"RR 1:{cfg['rr']:g} · вход: {fval('entry', cfg['entry'])} · "
                 f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}\n")
         c = calc(rows)
@@ -1097,19 +1110,50 @@ def hist_page(page):
     return txt, rows
 
 
+def live_prices():
+    try:
+        return {x["symbol"]: float(x["price"]) for x in bget("/api/v3/ticker/price")}
+    except Exception:
+        return {}
+
+
 def open_page():
     act = sorted(active(), key=lambda t: t["id"])
+    prices = live_prices() if act else {}
     txt = f"📂 <b>Активные сделки: {len(act)}</b>\n"
     rows = []
+    tot_r = tot_p = 0.0
+    n_open = 0
     if not act:
         txt += "\nСейчас нет."
     for t in act:
-        st = "⏳ лимитка" if t["status"] == "pending" else "📈 в позиции"
+        sign = 1 if t["dir"] == "long" else -1
+        px = prices.get(t["sym"])
+        if t["status"] == "pending":
+            st = "⏳ лимитка"
+            if px:
+                dist = (px / t["entry"] - 1) * 100
+                st += f" · до входа {dist:+.2f}%"
+        else:
+            st = "📈 в позиции"
+            if px:
+                risk = abs(t["entry"] - t.get("sl0", t["sl"])) or 1e-12
+                pnl = sign * (px / t["entry"] - 1) * 100
+                r = sign * (px - t["entry"]) / risk
+                tot_r += r
+                tot_p += pnl
+                n_open += 1
+                st += f" · {'🟢' if pnl >= 0 else '🔴'} <b>{pnl:+.2f}%</b> ({r:+.2f}R)"
+            if t.get("be"):
+                st += " 🔒"
         rrs = f" · RR 1:{t['rr']:g}" if t.get("rr") else ""
-        txt += (f"\n#{t['id']} <b>{t['sym']}</b> {t['dir'].upper()} {t['tf']} · {st}{rrs}\n"
+        txt += (f"\n#{t['id']} <b>{t['sym']}</b> {t['dir'].upper()} {t['tf']}{rrs}\n"
+                f"   {st}\n"
                 f"   вход {fp(t['entry'])} · SL {fp(t['sl'])} · TP {fp(t['tp'])}\n")
         rows.append([{"text": f"❌ Закрыть #{t['id']}", "callback_data": f"x:{t['id']}"}])
-    rows.append([{"text": "🏠 Меню", "callback_data": "m"}])
+    if n_open:
+        txt += f"\n💼 Итого по открытым: <b>{tot_p:+.2f}%</b> ({tot_r:+.2f}R)"
+    rows.append([{"text": "🔄 Обновить", "callback_data": "o"}, {"text": "🏠 Меню", "callback_data": "m"}])
     return txt, rows
 
 
@@ -1289,6 +1333,7 @@ def on_callback(q):
                 send(chat, f"✋ #{t['id']} {t['sym']} закрыта вручную: {t['r']:+.2f}R · {t['pnl']:+.2f}%")
             show(chat, mid, *open_page())
     finally:
+        request_commit()
         try:
             tg("answerCallbackQuery", {"callback_query_id": q["id"], **({"text": note} if note else {})})
         except Exception:
