@@ -31,10 +31,10 @@ STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 TZ = timezone(timedelta(hours=5))  # Таджикистан
 
 DAY = 86_400_000
-TF_MS = {"5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
-         "2h": 7_200_000, "4h": 14_400_000}
-HTF = {"5m": "1h", "15m": "4h", "30m": "4h", "1h": "4h", "2h": "1d", "4h": "1d"}
-HTF_MS = {"1h": 3_600_000, "4h": 14_400_000, "1d": DAY}
+TF_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
+         "2h": 7_200_000, "4h": 14_400_000, "1d": 86_400_000}
+HTF = {"1m": "15m", "5m": "1h", "15m": "4h", "30m": "4h", "1h": "4h", "2h": "1d", "4h": "1d", "1d": "1w"}
+HTF_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": DAY, "1w": 7 * DAY}
 GOLD = "XAUUSD"          # золото как в MetaTrader 5 (данные Twelve Data, XAU/USD)
 TD_CAP = 750            # свой потолок запросов в сутки (бесплатный лимит 800)
 ALL_MS = {**TF_MS, "1m": 60_000, "1d": DAY, "1w": 7 * DAY}
@@ -92,7 +92,13 @@ GOLD_KEYS = ["tfs", "dir", "rr", "entry", "sl_buf", "be_at", "min_risk", "max_ri
              "levels", "pivot", "lvl_back", "lvl_age", "eq_tol", "liq",
              "closeback", "min_pierce", "wick_min", "trend", "trend_ema", "min_room",
              "expiry", "chart", "n_close", "n_fill"]
-GSPEC = [x for x in SPEC if x[0] in GOLD_KEYS]
+GOLD_TFS = ["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"]
+GSPEC = [(k, lbl, GOLD_TFS if k == "tfs" else opts, grp) for k, lbl, opts, grp in SPEC if k in GOLD_KEYS]
+GSPEC_D = {k: (lbl, opts, grp) for k, lbl, opts, grp in GSPEC}
+
+
+def spec_d(scope):
+    return GSPEC_D if scope == "g" else SPEC_D
 GOLD_DEFAULTS = {k: DEFAULTS[k] for k in GOLD_KEYS}
 GOLD_DEFAULTS.update(tfs=["15m", "1h"], min_risk=0.05, max_risk=0.5, vol_mult=0, tz=False)
 GROUPS = {"strat": "📐 Основное", "lvl": "🧱 Уровни", "filt": "🔎 Фильтры", "bot": "🤖 Бот"}
@@ -1032,13 +1038,15 @@ def track():
     global _gold_track_ts
     for sym, ts in by.items():
         gold = sym == GOLD
-        step = 300_000 if gold else 60_000       # золото ведём по 5-минуткам: экономим лимит Twelve Data
+        # золото ведём по 5-минуткам (экономим лимит Twelve Data), а если есть сделка на 1m — по минуткам
+        step = (60_000 if any(t["tf"] == "1m" for t in ts) else 300_000) if gold else 60_000
         try:
             if gold:
-                if time.time() - _gold_track_ts < 300:
+                if time.time() - _gold_track_ts < step / 1000 - 1:
                     continue
                 _gold_track_ts = time.time()
-            df = klines(sym, "5m" if gold else "1m", limit=1000, start=min(t["chk"] for t in ts))
+            df = klines(sym, ("1m" if step == 60_000 else "5m") if gold else "1m", limit=1000,
+                        start=min(t["chk"] for t in ts))
         except Exception:
             continue
         for t in ts:
@@ -1058,7 +1066,8 @@ def track():
 
 # ----------------------------------------------------------------- скан
 def fresh(df, tf):
-    return bool(df["t"]) and time.time() * 1000 - (df["t"][-1] + TF_MS[tf]) <= FRESH_MS
+    tol = max(FRESH_MS, min(TF_MS[tf] // 4, 3 * 3_600_000)) if df.get("gold") else FRESH_MS
+    return bool(df["t"]) and time.time() * 1000 - (df["t"][-1] + TF_MS[tf]) <= tol
 
 
 def gold_on():
@@ -1110,6 +1119,24 @@ def process_watch(tfs):
             made += 1
     S["watch"] = keep
     return made
+
+
+_scan_lock = threading.Lock()
+
+
+def scan_job(tfs):
+    """Скан в фоновом потоке. Если предыдущий ещё идёт, этот ждёт до 50 с, иначе пропускается."""
+    if not _scan_lock.acquire(timeout=50):
+        print(f"[scan] {tfs}: пропуск, предыдущий скан ещё идёт", flush=True)
+        return
+    try:
+        n = scan(tfs=tfs)
+        print(f"[scan] {tfs}: новых сигналов {n}", flush=True)
+    except Exception:
+        print(f"[scan] ошибка {tfs}", flush=True)
+        traceback.print_exc()
+    finally:
+        _scan_lock.release()
 
 
 def scan(tfs=None, manual=False):
@@ -1350,7 +1377,7 @@ def backtest_run(chat):
         _bt_running = False
 
 
-BT_MAX = {"5m": 40000, "15m": 40000, "30m": 40000, "1h": 40000, "2h": 30000, "4h": 20000}
+BT_MAX = {"1d": 5000, "1m": 30000, "5m": 40000, "15m": 40000, "30m": 40000, "1h": 40000, "2h": 30000, "4h": 20000}
 
 
 def gold_backtest_run(chat):
@@ -1643,7 +1670,7 @@ def settings_page(group, scope="c"):
 
 def option_page(key, scope="c"):
     g = scope == "g"
-    lbl, opts, grp = SPEC_D[key]
+    lbl, opts, grp = spec_d(scope)[key]
     cur = scfg(scope)[key]
     pt, pv_ = ("gt", "gv") if g else ("t", "v")
     if key in MULTI:
@@ -1656,6 +1683,9 @@ def option_page(key, scope="c"):
                 for i, o in enumerate(opts)]
     if g:
         txt = txt.replace("⚙️", "🥇", 1)
+        if key == "tfs":
+            txt += ("\n\n⚠️ 1m тратит ~1400 запросов Twelve Data в сутки: бесплатного лимита (750) хватит "
+                    "примерно на 12 часов, потом золото до 00:00 UTC не сканируется. 5m ≈ 280, 15m ≈ 95, 1h ≈ 24, 4h ≈ 6, 1d ≈ 1.")
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     rows.append([{"text": "◀️ Назад", "callback_data": f"{'gg' if g else 'g'}:{grp}"}])
     return txt, rows
@@ -1770,14 +1800,14 @@ def on_callback(q):
         elif d.startswith(("v:", "gv:")):
             sc = "g" if d.startswith("gv:") else "c"
             _, k, i = d.split(":")
-            scfg(sc)[k] = SPEC_D[k][1][int(i)]
+            scfg(sc)[k] = spec_d(sc)[k][1][int(i)]
             _univ["key"] = None
             show(chat, mid, *option_page(k, sc))
             note = "Сохранено"
         elif d.startswith(("t:", "gt:")):
             sc = "g" if d.startswith("gt:") else "c"
             _, k, i = d.split(":")
-            o = SPEC_D[k][1][int(i)]
+            o = spec_d(sc)[k][1][int(i)]
             cur = list(scfg(sc)[k])
             if o in cur:
                 if len(cur) > 1:
@@ -1786,7 +1816,7 @@ def on_callback(q):
                     note = "Нужен минимум один"
             else:
                 cur.append(o)
-            scfg(sc)[k] = [x for x in SPEC_D[k][1] if x in cur]
+            scfg(sc)[k] = [x for x in spec_d(sc)[k][1] if x in cur]
             show(chat, mid, *option_page(k, sc))
         elif d in ("defq", "gdefq"):
             g = d == "gdefq"
@@ -1828,7 +1858,8 @@ def on_callback(q):
             show(chat, mid, *main_menu())
         elif d == "scan":
             tg("answerCallbackQuery", {"callback_query_id": q["id"], "text": "Сканирую…"})
-            scan(manual=True)
+            with _scan_lock:
+                scan(manual=True)
         elif d == "bt":
             start_backtest(chat)
         elif d == "about":
@@ -1895,12 +1926,7 @@ def main():
                         lc[tf] = cur
                         due.append(tf)
                 if due:
-                    try:
-                        n = scan(tfs=due)
-                        print(f"[scan] {due}: новых сигналов {n}", flush=True)
-                    except Exception:
-                        print(f"[scan] ошибка {due}", flush=True)
-                        traceback.print_exc()
+                    threading.Thread(target=scan_job, args=(due,), daemon=True).start()
             maybe_commit()
         except Exception as e:
             print(f"[loop] ошибка: {e}", flush=True)
