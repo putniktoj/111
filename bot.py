@@ -87,25 +87,63 @@ SPEC = [
     ("bt_coins", "Монет в бэктесте", [10, 20, 30, 50, 100], "bot"),
 ]
 SPEC_D = {k: (lbl, opts, grp) for k, lbl, opts, grp in SPEC}
-# Золото: те же настройки, что у крипты, но отдельные (кроме крипто-специфичных: монеты, объём, лимиты)
-GOLD_KEYS = ["tfs", "dir", "rr", "entry", "sl_buf", "be_at", "min_risk", "max_risk",
-             "levels", "pivot", "lvl_back", "lvl_age", "eq_tol", "liq",
-             "closeback", "min_pierce", "wick_min", "trend", "trend_ema", "min_room",
-             "expiry", "chart", "n_close", "n_fill"]
+# Золото: отдельная стратегия order flow (absorption / exhaustion) со своими настройками
 GOLD_TFS = ["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"]
-GSPEC = [(k, lbl, GOLD_TFS if k == "tfs" else opts, grp) for k, lbl, opts, grp in SPEC if k in GOLD_KEYS]
+GGROUPS = {"strat": "📐 Основное", "flow": "🌊 Поток", "prof": "📊 Профиль", "filt": "🔎 Свип/CVD", "bot": "🤖 Бот"}
+GSPEC = [
+    ("tfs", "Таймфреймы", GOLD_TFS, "strat"),
+    ("dir", "Направление", ["both", "long", "short"], "strat"),
+    ("mode", "Режим сигнала", ["full", "abs", "exh"], "strat"),
+    ("entry", "Вход (режимы со свипом)", ["close", "confirm"], "strat"),
+    ("tp_mode", "Тейк", ["poc", "rr"], "strat"),
+    ("rr", "RR (если тейк по RR)", [1.0, 1.5, 2.0, 3.0, 4.0, 5.0], "strat"),
+    ("min_rr", "Мин. RR до POC", [0, 1.0, 1.5, 2.0], "strat"),
+    ("sl_buf", "Буфер SL за low %", [0.0, 0.02, 0.05, 0.1], "strat"),
+    ("be_at", "Безубыток после", [0, 1.0, 1.5], "strat"),
+    ("min_risk", "Мин. стоп %", [0.02, 0.05, 0.1, 0.2], "strat"),
+    ("max_risk", "Макс. стоп %", [0.3, 0.5, 1.0, 2.0, 5.0], "strat"),
+    ("abs_n", "Свечей в кластере", [2, 3, 4, 5, 6], "flow"),
+    ("vol_k", "Объём кластера (×средний)", [1.2, 1.5, 2.0, 2.5, 3.0], "flow"),
+    ("flat_atr", "«Нет движения»: диапазон ≤ ×ATR", [0.6, 0.8, 1.0, 1.5], "flow"),
+    ("delta_min", "Мин. перекос delta", [0.05, 0.1, 0.15, 0.2, 0.3], "flow"),
+    ("exh_k", "Истощение: объём ≤ ×средний", [0.5, 0.6, 0.7, 0.8], "flow"),
+    ("exh_fade", "Истощение: delta ≤ доля слива", [0.5, 0.6, 0.7, 0.8], "flow"),
+    ("flush_n", "Слив: свечей до кластера", [5, 8, 12, 20], "flow"),
+    ("flush_atr", "Слив: мин. ход (×ATR)", [1.0, 1.5, 2.0, 3.0], "flow"),
+    ("vp_back", "Профиль: свечей", [50, 100, 200, 300], "prof"),
+    ("vp_bins", "Профиль: уровней цены", [24, 36, 48, 72], "prof"),
+    ("va_pct", "Value Area %", [60, 70, 80], "prof"),
+    ("need_val", "Требовать зону VAL/VAH", [True, False], "prof"),
+    ("val_tol", "Допуск до VAL (×ATR)", [0.25, 0.5, 1.0, 1.5], "prof"),
+    ("closeback", "Свип с возвратом", [True, False], "filt"),
+    ("sweep_vol", "Объём свипа (макс. ×средний)", [0.6, 0.8, 1.0, 1.5], "filt"),
+    ("need_cvd", "Требовать CVD higher-low", [True, False], "filt"),
+    ("setup_back", "Окно сетапа (свечей)", [6, 10, 15, 20], "filt"),
+    ("chart", "График в сигнале", [True, False], "bot"),
+    ("n_close", "Увед. о закрытии", [True, False], "bot"),
+]
 GSPEC_D = {k: (lbl, opts, grp) for k, lbl, opts, grp in GSPEC}
 
 
 def spec_d(scope):
     return GSPEC_D if scope == "g" else SPEC_D
-GOLD_DEFAULTS = {k: DEFAULTS[k] for k in GOLD_KEYS}
-GOLD_DEFAULTS.update(tfs=["15m", "1h"], min_risk=0.05, max_risk=0.5, vol_mult=0, tz=False)
+
+
+GOLD_DEFAULTS = {
+    "tfs": ["15m", "1h"], "dir": "both", "mode": "full", "entry": "close", "tp_mode": "poc", "rr": 2.0,
+    "min_rr": 1.0, "sl_buf": 0.0, "be_at": 0, "min_risk": 0.02, "max_risk": 1.0,
+    "abs_n": 3, "vol_k": 1.5, "flat_atr": 1.0, "delta_min": 0.1, "exh_k": 0.7, "exh_fade": 0.7,
+    "flush_n": 8, "flush_atr": 1.5, "vp_back": 100, "vp_bins": 48, "va_pct": 70, "need_val": True,
+    "val_tol": 0.5, "closeback": True, "sweep_vol": 1.0, "need_cvd": True, "setup_back": 10,
+    "chart": True, "n_close": True,
+}
 GROUPS = {"strat": "📐 Основное", "lvl": "🧱 Уровни", "filt": "🔎 Фильтры", "bot": "🤖 Бот"}
 DIR_RU = {"both": "LONG+SHORT", "long": "только LONG", "short": "только SHORT"}
 RU = {
     "entry": {"close": "по закрытию", "mid": "50% свечи (лимитка)", "confirm": "после подтверждения"},
     "trend": {"off": "выкл", "with": "по тренду", "with*": "по тренду (D/W искл.)"},
+    "mode": {"full": "поглощение+свип+CVD", "abs": "только поглощение", "exh": "истощение+свип+CVD"},
+    "tp_mode": {"poc": "POC (Point of Control)", "rr": "по RR"},
     "levels": {"swing": "свинг", "equal": "равные", "day": "вчера D", "week": "неделя W", "range": "диапазон"},
 }
 LVL_NAME = {  # (для LONG, для SHORT)
@@ -135,6 +173,14 @@ def fval(k, v):
         return "выкл" if not v else f"{int(round(v * 100))}%"
     if k in ("min_pierce", "sl_buf", "min_risk", "max_risk", "eq_tol", "gold_min_risk", "gold_max_risk"):
         return f"{v:g}%"
+    if k in ("delta_min", "exh_fade"):
+        return f"{int(round(v * 100))}%"
+    if k in ("vol_k", "flat_atr", "val_tol", "flush_atr", "sweep_vol", "exh_k"):
+        return f"×{v:g}"
+    if k == "min_rr":
+        return "выкл" if not v else f"1:{v:g}"
+    if k == "va_pct":
+        return f"{v}%"
     return str(v)
 
 
@@ -165,7 +211,9 @@ def load_state():
                 for ok_, nk in (("gold_tfs", "tfs"), ("gold_min_risk", "min_risk"), ("gold_max_risk", "max_risk")):
                     if ok_ in old:
                         g[nk] = old[ok_]
-            g.update(d.get("gset", {}))
+            g.update({k: v for k, v in d.get("gset", {}).items() if k in GOLD_DEFAULTS})
+            if g.get("entry") not in ("close", "confirm"):
+                g["entry"] = "close"
             S["gset"] = g
         except Exception:
             traceback.print_exc()
@@ -364,7 +412,8 @@ def klines(sym, tf, limit=300, start=None):
     rows = [r for r in bget("/api/v3/klines", p) if r[6] < now]  # только закрытые
     return {"t": [int(r[0]) for r in rows], "o": [float(r[1]) for r in rows],
             "h": [float(r[2]) for r in rows], "l": [float(r[3]) for r in rows],
-            "c": [float(r[4]) for r in rows], "v": [float(r[5]) for r in rows]}
+            "c": [float(r[4]) for r in rows], "v": [float(r[5]) for r in rows],
+            "dl": [2 * float(r[9]) - float(r[5]) for r in rows]}  # delta = покупки тейкеров − продажи
 
 
 STABLE = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "EUR", "AEUR", "USDE", "XUSD", "PYUSD", "USD1", "UST"}
@@ -568,6 +617,11 @@ def from_long(st, dr):
             st[k] = -st[k]
     if "tz_lo" in st:
         st["tz_lo"], st["tz_hi"] = -st["tz_hi"], -st["tz_lo"]
+    for k in ("poc", "cl_hi"):
+        if k in st:
+            st[k] = -st[k]
+    if "val_p" in st:
+        st["val_p"], st["vah_p"] = -st["vah_p"], -st["val_p"]
     return st
 
 
@@ -762,6 +816,367 @@ def confirm_long(d, k, w, pv, ex, cfg):
     if not (d["c"][k] > d["o"][k] and d["c"][k] > w["c_sw"] and d["l"][k] >= w["ext"]):
         return None
     return finish(d, k, w, pv, ex, cfg, d["c"][k])
+
+
+# ----------------------------------------------------------------- ЗОЛОТО: order flow (absorption / exhaustion)
+GOLDX = "PAXGUSDT"   # золото на споте Binance: у XAU/USD объёма нет, а здесь есть реальный объём и delta
+GOLD_PRICE_KEYS = ("ref", "ext", "sl", "entry", "tp", "poc", "cl_hi", "val_p", "vah_p")
+
+
+def atr_at(h, l, c, i, n=14):
+    i0 = max(1, i - n + 1)
+    return sum(max(h[k] - l[k], abs(h[k] - c[k - 1]), abs(l[k] - c[k - 1])) for k in range(i0, i + 1)) / (i - i0 + 1)
+
+
+def flow_view(df, dr):
+    """LONG-вид данных. Для SHORT зеркалим цену и знак delta/CVD (объём не меняется)."""
+    if "cvd" not in df:
+        acc, cv = 0.0, []
+        for x in df["dl"]:
+            acc += x
+            cv.append(acc)
+        df["cvd"] = cv
+    if dr == "long":
+        return df
+    ng = lambda a: [-x for x in a]
+    return {"t": df["t"], "o": ng(df["o"]), "h": ng(df["l"]), "l": ng(df["h"]), "c": ng(df["c"]),
+            "v": df["v"], "dl": ng(df["dl"]), "cvd": ng(df["cvd"])}
+
+
+def vprofile(h, l, v, a, b, bins, va_pct):
+    """Профиль объёма по свечам [a, b): объём свечи равномерно распределяется по её диапазону.
+    Возвращает (POC, VAL, VAH): POC — уровень с макс. объёмом, VA — зона va_pct% объёма вокруг POC."""
+    if b - a < 5:
+        return None
+    lo, hi = min(l[a:b]), max(h[a:b])
+    if hi <= lo:
+        return None
+    step = (hi - lo) / bins
+    vol = [0.0] * bins
+    for i in range(a, b):
+        if v[i] <= 0:
+            continue
+        i0 = max(0, min(bins - 1, int((l[i] - lo) / step)))
+        i1 = max(0, min(bins - 1, int((h[i] - lo) / step)))
+        share = v[i] / (i1 - i0 + 1)
+        for k in range(i0, i1 + 1):
+            vol[k] += share
+    tot = sum(vol)
+    if tot <= 0:
+        return None
+    p = max(range(bins), key=lambda k: vol[k])
+    lo_i = hi_i = p
+    acc = vol[p]
+    while acc < tot * va_pct / 100:
+        up = vol[hi_i + 1] if hi_i + 1 < bins else -1.0
+        dn = vol[lo_i - 1] if lo_i - 1 >= 0 else -1.0
+        if up < 0 and dn < 0:
+            break
+        if up >= dn:
+            hi_i += 1
+            acc += up
+        else:
+            lo_i -= 1
+            acc += dn
+    return lo + (p + 0.5) * step, lo + lo_i * step, lo + (hi_i + 1) * step
+
+
+def cluster_ok(d, ca, cb, kind, cfg):
+    """Кластер свечей [ca, cb] после слива: цена стоит. abs — объём высокий, delta сильно в минус
+    (продавцы бьют по bid, но цена не идёт). exh — объём низкий, delta затухает."""
+    h, l, c, v, dl = d["h"], d["l"], d["c"], d["v"], d["dl"]
+    fn = cfg["flush_n"]
+    if ca < fn + 22:
+        return None
+    avg = sum(v[ca - 20:ca]) / 20
+    atr = atr_at(h, l, c, ca - 1)
+    if avg <= 0 or atr <= 0:
+        return None
+    lo, hi = min(l[ca:cb + 1]), max(h[ca:cb + 1])
+    if hi - lo > cfg["flat_atr"] * atr:
+        return None                                    # «нет движения»
+    f0 = ca - fn
+    flush = max(h[f0:ca]) - c[ca - 1]
+    if flush < cfg["flush_atr"] * atr or sum(dl[f0:ca]) >= 0:
+        return None                                    # до этого был слив на продажах
+    n_ = cb - ca + 1
+    vs = sum(v[ca:cb + 1])
+    vk = vs / n_ / avg
+    dr_ = sum(dl[ca:cb + 1]) / vs if vs > 0 else 0.0
+    if kind == "abs":
+        if vk < cfg["vol_k"] or dr_ > -cfg["delta_min"]:
+            return None
+    else:
+        fa = sum(abs(x) for x in dl[f0:ca]) / fn
+        if vk > cfg["exh_k"] or fa <= 0 or sum(abs(x) for x in dl[ca:cb + 1]) / n_ > cfg["exh_fade"] * fa:
+            return None
+    return {"ca": ca, "cb": cb, "lo": lo, "hi": hi, "vk": vk, "dr": dr_, "atr": atr,
+            "rng": (hi - lo) / atr, "flush": flush / atr}
+
+
+def flow_detect(d, s, cfg):
+    """Сетап LONG по последней закрытой свече s (SHORT — через зеркальный вид).
+    full: слив в VAL -> поглощение -> свип лоя на малых принтах -> CVD higher-low -> вход; SL под low, TP в POC.
+    exh : то же, но вместо поглощения — истощение (низкий объём, delta затухает).
+    abs : поглощение у VAL + подтверждающая бычья свеча."""
+    o, h, l, c, v, t, cvd = d["o"], d["h"], d["l"], d["c"], d["v"], d["t"], d["cvd"]
+    mode = cfg["mode"]
+    kind = "exh" if mode == "exh" else "abs"
+    gap, an = cfg["setup_back"], cfg["abs_n"]
+    if s < cfg["vp_back"] + gap + an + cfg["flush_n"] + 25:
+        return None
+    sv = None
+    if mode == "abs":
+        if not c[s] > o[s]:
+            return None
+        cb = s - 1
+        cl = cluster_ok(d, cb - an + 1, cb, "abs", cfg)
+        if not cl or c[s] <= (cl["lo"] + cl["hi"]) / 2:
+            return None
+        j, ext, entry, cvd_ok = s, min(cl["lo"], l[s]), c[s], None
+    else:
+        j = s if cfg["entry"] == "close" else s - 1
+        if cfg["entry"] == "confirm" and not (c[s] > o[s] and c[s] > c[j]):
+            return None
+        if not l[j] < min(l[j - gap - an:j]):
+            return None                                # быстрый отсев: нет прокола локальных минимумов
+        cl = None
+        for cb in range(j - 1, j - gap - 1, -1):
+            x = cluster_ok(d, cb - an + 1, cb, kind, cfg)
+            if x and l[j] < x["lo"] and (not cfg["closeback"] or c[j] > x["lo"]):
+                cl = x
+                break
+        if not cl:
+            return None
+        avg = sum(v[j - 20:j]) / 20
+        if avg <= 0 or v[j] > cfg["sweep_vol"] * avg:
+            return None                                # свип должен идти на «мелких принтах»
+        sv = v[j] / avg
+        cvd_ok = cvd[j] > min(cvd[cl["ca"]:cl["cb"] + 1])   # CVD higher low при lower low цены
+        if cfg["need_cvd"] and not cvd_ok:
+            return None
+        ext, entry = l[j], c[s]
+    a0 = max(0, cl["ca"] - cfg["vp_back"])
+    prof = vprofile(h, l, v, a0, cl["ca"], cfg["vp_bins"], cfg["va_pct"])
+    if not prof:
+        return None
+    poc, val, vah = prof
+    if cfg["need_val"] and cl["lo"] > val + cfg["val_tol"] * cl["atr"]:
+        return None                                    # кластер должен быть у нижней границы зоны стоимости
+    sl = ext - abs(ext) * cfg["sl_buf"] / 100
+    risk = entry - sl
+    if risk <= 0:
+        return None
+    rp = risk / abs(entry) * 100
+    if rp < cfg["min_risk"] or rp > cfg["max_risk"]:
+        return None
+    if cfg["tp_mode"] == "poc":
+        if poc <= entry:
+            return None
+        tp = poc
+    else:
+        tp = entry + risk * cfg["rr"]
+    rr_eff = (tp - entry) / risk
+    if cfg["tp_mode"] == "poc" and rr_eff < cfg["min_rr"]:
+        return None
+    return dict(s=s, j=j, ca=cl["ca"], cb=cl["cb"], ref=cl["lo"], cl_hi=cl["hi"], ext=ext, sl=sl,
+                entry=entry, tp=tp, poc=poc, val_p=val, vah_p=vah, risk_pct=rp, rr_eff=rr_eff,
+                kind=kind, mode=mode, vk=cl["vk"], dr=cl["dr"], rng=cl["rng"], flush=cl["flush"],
+                sv=sv, cvd_ok=cvd_ok, t_sweep=t[j])
+
+
+def shift_df(df, sh):
+    out = dict(df)
+    for k in ("o", "h", "l", "c"):
+        out[k] = [x + sh for x in df[k]]
+    return out
+
+
+def xau_shift():
+    """Разница цены XAUUSD (Twelve Data, как в MT5) и PAXG (Binance) в моменте: переводим уровни на XAUUSD."""
+    xau = td_price()
+    pax = float(bget("/api/v3/ticker/price", {"symbol": GOLDX})["price"])
+    return xau - pax
+
+
+def gold_signal_text(t):
+    long = t["dir"] == "long"
+    ic = "🟢" if long else "🔴"
+    pc = lambda x: f"{(x / t['entry'] - 1) * 100:+.2f}%"
+    side = "VAL (нижняя граница зоны стоимости)" if long else "VAH (верхняя граница зоны стоимости)"
+    pressure = ("продавцы бьют по bid, но цена не падает" if long
+                else "покупатели бьют по ask, но цена не растёт")
+    sweep_w = "лоя" if long else "хая"
+    cvd_w = "higher low (более высокий минимум)" if long else "lower high (более низкий максимум)"
+    kind = t["kind"]
+    txt = (f"{ic} <b>{'LONG' if long else 'SHORT'}</b> #{t['id']} · <b>{t['sym']}</b> · {t['tf']} · 🌊 order flow\n"
+           f"📍 Вход: <code>{fp(t['entry'])}</code>\n"
+           f"🛑 SL: <code>{fp(t['sl'])}</code> ({pc(t['sl'])}) — за {'low' if long else 'high'} свипа\n"
+           f"🎯 TP: <code>{fp(t['tp'])}</code> ({pc(t['tp'])}) · RR 1:{t['rr']:.2f}"
+           f"{' — Point of Control' if t['tp_mode'] == 'poc' else ''}\n\n<b>Почему вход:</b>\n")
+    txt += (f"1️⃣ Слив в {side}: <code>{fp(t['val_p'] if long else t['vah_p'])}</code>, "
+            f"POC (цель) <code>{fp(t['poc'])}</code>\n")
+    if kind == "abs":
+        txt += (f"2️⃣ Поглощение (absorption): {t['abs_n']} св., объём ×{t['vk']:.1f} от среднего при почти нулевом "
+                f"движении (диапазон {t['rng']:.1f}×ATR), delta {t['dr'] * 100:+.0f}% — {pressure}\n")
+    else:
+        txt += (f"2️⃣ Истощение (exhaustion): объём всего ×{t['vk']:.1f} от среднего, цена стоит "
+                f"({t['rng']:.1f}×ATR), delta затухает — давить на цену некому\n")
+    if t["mode"] == "abs":
+        txt += "3️⃣ Подтверждение: бычья свеча закрылась выше середины кластера\n" if long else \
+               "3️⃣ Подтверждение: медвежья свеча закрылась ниже середины кластера\n"
+    else:
+        txt += (f"3️⃣ Свип {sweep_w} {fdt(t['t_sweep'])}: объём ×{t['sv']:.1f} (мелкие принты), "
+                f"закрытие {'выше' if long else 'ниже'} уровня кластера <code>{fp(t['ref'])}</code>\n")
+        if t.get("cvd_ok"):
+            txt += f"4️⃣ CVD: {cvd_w} при обновлении экстремума цены — дивергенция\n"
+    txt += (f"ℹ️ Поток (объём/delta/CVD) — по PAXG (Binance), цены пересчитаны на XAUUSD "
+            f"(поправка {t['shift']:+.2f}$)")
+    return txt
+
+
+def make_gold_chart(dfs, flow, so, tf):
+    """Свечи XAUUSD + Value Area/POC + кластер + свип + зоны сделки; снизу volume/delta и CVD."""
+    n = len(dfs["c"])
+    long = so["dir"] == "long"
+    a = max(0, min(so["ca"], so["j"]) - 30)
+    a = max(0, min(a, n - 45))
+    fig = plt.figure(figsize=(9, 7.2), dpi=110)
+    gs = fig.add_gridspec(3, 1, height_ratios=[5, 1.2, 1.8], hspace=0.07)
+    ax = fig.add_subplot(gs[0])
+    axv = fig.add_subplot(gs[1], sharex=ax)
+    axc = fig.add_subplot(gs[2], sharex=ax)
+    bg = "#0f1419"
+    fig.patch.set_facecolor(bg)
+    for x in (ax, axv, axc):
+        x.set_facecolor(bg)
+        x.grid(color="#1c2530", lw=0.5)
+        for sp in x.spines.values():
+            sp.set_color("#2a3441")
+        x.tick_params(colors="#8a96a3", labelsize=7)
+    x0, x1 = n - 1, n + 8
+    for i in range(a, n):
+        o, h, l, c = dfs["o"][i], dfs["h"][i], dfs["l"][i], dfs["c"][i]
+        col = "#26a69a" if c >= o else "#ef5350"
+        ax.vlines(i, l, h, color=col, lw=1)
+        ax.add_patch(Rectangle((i - 0.35, min(o, c)), 0.7, max(abs(c - o), 1e-9), color=col))
+        dcol = "#26a69a" if flow["dl"][i] >= 0 else "#ef5350"
+        axv.bar(i, flow["v"][i], color=dcol, width=0.7)
+    ax.add_patch(Rectangle((a, so["val_p"]), x1 - a, so["vah_p"] - so["val_p"], color="#5c6bc0", alpha=0.10))
+    edge = so["val_p"] if long else so["vah_p"]
+    ax.hlines(edge, a, x1, colors="#7986cb", lw=1.1)
+    ax.text(a, edge, " VAL" if long else " VAH", color="#9fa8da", fontsize=8, va="top" if long else "bottom")
+    ax.hlines(so["poc"], a, x1, colors="#ffd54f", ls="--", lw=1.2)
+    ax.text(a, so["poc"], " POC", color="#ffd54f", fontsize=8, va="bottom")
+    ca, cb, j = so["ca"], so["cb"], so["j"]
+    clo, chi = min(dfs["l"][ca:cb + 1]), max(dfs["h"][ca:cb + 1])
+    ax.add_patch(Rectangle((ca - 0.5, clo), cb - ca + 1, chi - clo, fill=False, ec="#ff7043", lw=1.6))
+    ax.text(ca - 0.5, chi if long else clo, " ABSORPTION" if so["kind"] == "abs" else " EXHAUSTION",
+            color="#ff8a65", fontsize=8, va="bottom" if long else "top")
+    if so["mode"] != "abs":
+        ax.annotate("SWEEP", (j, dfs["l"][j] if long else dfs["h"][j]), xytext=(0, -22 if long else 22),
+                    textcoords="offset points", color="#ffb74d", fontsize=8, ha="center",
+                    arrowprops=dict(arrowstyle="->", color="#ffb74d"))
+    ax.add_patch(Rectangle((x0, min(so["entry"], so["sl"])), x1 - x0, abs(so["entry"] - so["sl"]),
+                           color="#ef5350", alpha=0.14))
+    ax.add_patch(Rectangle((x0, min(so["entry"], so["tp"])), x1 - x0, abs(so["entry"] - so["tp"]),
+                           color="#66bb6a", alpha=0.14))
+    for name, y, col in (("ВХОД", so["entry"], "#42a5f5"), ("SL", so["sl"], "#ef5350"),
+                         ("TP (POC)" if so.get("tp_mode") == "poc" else "TP", so["tp"], "#66bb6a")):
+        ax.hlines(y, x0, x1, colors=col, lw=1.3)
+        ax.text(x1 + 0.3, y, f"{name}  {fp(y)}", color=col, fontsize=8, va="center")
+    ys = [so["sl"], so["tp"], so["poc"], so["val_p"], so["vah_p"]] + dfs["l"][a:] + dfs["h"][a:]
+    pad = (max(ys) - min(ys)) * 0.05
+    ax.set_ylim(min(ys) - pad, max(ys) + pad)
+    ax.set_xlim(a - 1, x1 + 14)
+    cv = flow["cvd"]
+    axc.plot(range(a, n), cv[a:n], color="#e0e0e0", lw=1.3)
+    axc.text(a, max(cv[a:n]), " CVD", color="#bdbdbd", fontsize=8, va="top")
+    if so["mode"] != "abs":
+        seg = cv[ca:cb + 1]
+        k = ca + (seg.index(min(seg)) if long else seg.index(max(seg)))
+        axc.plot([k, j], [cv[k], cv[j]], color="#ff7043", lw=1.4, marker="o", ms=4)
+        axc.text(j, cv[j], "  higher low" if long else "  lower high", color="#ff8a65", fontsize=8,
+                 va="top" if long else "bottom")
+    ticks = [i for i in range(a, n) if (i - a) % 8 == 0]
+    axc.set_xticks(ticks)
+    axc.set_xticklabels([fdt(dfs["t"][i])[6:] for i in ticks], color="#8a96a3", fontsize=7)
+    plt.setp(ax.get_xticklabels(), visible=False)
+    plt.setp(axv.get_xticklabels(), visible=False)
+    axv.set_yticks([])
+    ax.set_title(f"{GOLD} · {tf} · {'LONG' if long else 'SHORT'} · order flow", color="white", fontsize=11)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", facecolor=bg)
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def open_gold_signal(tf, df, dr, st, cfg, sh):
+    so = from_long(st, dr)
+    so["dir"] = dr
+    so["tp_mode"] = cfg["tp_mode"]
+    for k in GOLD_PRICE_KEYS:
+        so[k] += sh
+    dfs = shift_df(df, sh)
+    now = int(time.time() * 1000)
+    t = {"id": S["next_id"], "sym": GOLD, "tf": tf, "dir": dr, "status": "open",
+         "entry": so["entry"], "sl": so["sl"], "sl0": so["sl"], "tp": so["tp"], "rr": round(so["rr_eff"], 2),
+         "created": now, "filled": now, "chk": df["t"][-1] + TF_MS[tf], "r": None, "pnl": None,
+         "expiry": 0, "be_at": cfg["be_at"], "kind": so["kind"], "mode": so["mode"], "tp_mode": cfg["tp_mode"],
+         "abs_n": cfg["abs_n"], "vk": so["vk"], "dr": so["dr"], "rng": so["rng"], "sv": so["sv"],
+         "cvd_ok": so["cvd_ok"], "t_sweep": so["t_sweep"], "poc": so["poc"], "val_p": so["val_p"],
+         "vah_p": so["vah_p"], "ref": so["ref"], "ext": so["ext"], "risk_pct": so["risk_pct"],
+         "shift": sh, "ltype": "flow"}
+    S["next_id"] += 1
+    S["trades"].append(t)
+    try:
+        if cfg["chart"]:
+            send_photo(owner(), make_gold_chart(dfs, df, so, tf), gold_signal_text(t))
+        else:
+            send(owner(), gold_signal_text(t))
+    except Exception:
+        traceback.print_exc()
+    return t
+
+
+def scan_gold(tfs):
+    """Живой скан золота: поток по PAXG (Binance), уровни переводятся на XAUUSD (Twelve Data)."""
+    if not gold_on():
+        return 0
+    cfg = gold_cfg()
+    dirs = ["long", "short"] if cfg["dir"] == "both" else [cfg["dir"]]
+    need = min(1000, cfg["vp_back"] + cfg["setup_back"] + cfg["abs_n"] + cfg["flush_n"] + 80)
+    busy = {(t["sym"], t["tf"]) for t in active()}
+    new = 0
+    for tf in tfs:
+        if tf not in S["gset"]["tfs"] or (GOLD, tf) in busy:
+            continue
+        if len(active()) >= S["settings"]["max_open"]:
+            break
+        try:
+            df = klines(GOLDX, tf, limit=need)
+            if not fresh(df, tf):
+                continue
+            res = []
+            for dr in dirs:
+                dd = flow_view(df, dr)
+                st = flow_detect(dd, len(dd["c"]) - 1, cfg)
+                if st:
+                    res.append((dr, st))
+            if len(res) != 1:
+                continue
+            dr, st = res[0]
+            key = f"G|{tf}|{dr}|{st['t_sweep']}"
+            if key in S["seen"]:
+                continue
+            sh = xau_shift()
+            S["seen"][key] = int(time.time())
+            open_gold_signal(tf, df, dr, st, cfg, sh)
+            new += 1
+        except Exception:
+            traceback.print_exc()
+    return new
 
 
 # ----------------------------------------------------------------- график
@@ -1147,8 +1562,6 @@ def scan(tfs=None, manual=False):
     syms = universe()
     busy = {(t["sym"], t["tf"]) for t in active()}
     jobs = [(sym, tf) for tf in tfs if tf in cfg["tfs"] for sym in syms if (sym, tf) not in busy]
-    if gold_on():
-        jobs += [(GOLD, tf) for tf in tfs if tf in S["gset"]["tfs"] and (GOLD, tf) not in busy]
     limit = min(1000, cfg["lvl_back"] + 60)
 
     def work(job):
@@ -1189,6 +1602,7 @@ def scan(tfs=None, manual=False):
             continue
         open_signal(sym, tf, df, dr, st, gold_cfg(cfg) if sym == GOLD else cfg, ttxt)
         new += 1
+    new += scan_gold(tfs)
     cut = time.time() - 3 * 86400
     S["seen"] = {k: v for k, v in S["seen"].items() if v > cut}
     if manual and owner():
@@ -1223,7 +1637,7 @@ def sim_long(d, i0, st, cfg, pending):
         if l[j] <= sl:
             return ("be", 0.0, j) if be else ("sl", -1.0, j)
         if h[j] >= tp:
-            return "tp", cfg["rr"], j
+            return "tp", (tp - entry) / risk, j
         if cfg["be_at"] and not be and h[j] >= entry + cfg["be_at"] * risk:
             be, sl = True, entry
     return "open", 0.0, n - 1
@@ -1377,56 +1791,88 @@ def backtest_run(chat):
         _bt_running = False
 
 
-BT_MAX = {"1d": 5000, "1m": 30000, "5m": 40000, "15m": 40000, "30m": 40000, "1h": 40000, "2h": 30000, "4h": 20000}
+BT_MAX = {"1m": 20000, "5m": 40000, "15m": 40000, "30m": 40000, "1h": 40000, "2h": 30000, "4h": 20000, "1d": 3000}
+
+
+def bn_history(sym, tf, max_bars):
+    """История Binance постранично назад (по 1000 свечей): объём и delta включены."""
+    out = {k: [] for k in ("t", "o", "h", "l", "c", "v", "dl")}
+    end = None
+    while len(out["t"]) < max_bars:
+        p = {"symbol": sym, "interval": tf, "limit": 1000}
+        if end:
+            p["endTime"] = end
+        raw = bget("/api/v3/klines", p)
+        if not raw:
+            break
+        now = time.time() * 1000
+        rows = [r for r in raw if r[6] < now]
+        if not rows or (out["t"] and int(rows[-1][0]) >= out["t"][0]):
+            break
+        page = {"t": [int(r[0]) for r in rows], "o": [float(r[1]) for r in rows],
+                "h": [float(r[2]) for r in rows], "l": [float(r[3]) for r in rows],
+                "c": [float(r[4]) for r in rows], "v": [float(r[5]) for r in rows],
+                "dl": [2 * float(r[9]) - float(r[5]) for r in rows]}
+        for k in out:
+            out[k] = page[k] + out[k]
+        if len(raw) < 1000:
+            break
+        end = int(raw[0][0]) - 1
+        time.sleep(0.15)
+    return out
+
+
+def bt_gold_tf(df, tf, cfg, dirs):
+    """Бэктест стратегии золота на одном таймфрейме (данные PAXG, цены без пересчёта)."""
+    rows = []
+    n = len(df["t"])
+    start = cfg["vp_back"] + cfg["setup_back"] + cfg["abs_n"] + cfg["flush_n"] + 25
+    for dr in dirs:
+        dd = flow_view(df, dr)
+        busy = -1
+        for s in range(start, n - 1):
+            if s <= busy:
+                continue
+            st = flow_detect(dd, s, cfg)
+            if not st:
+                continue
+            status, r, end = sim_long(dd, s + 1, st, cfg, False)
+            busy = end
+            if status in ("cancel", "open"):
+                continue
+            rows.append({"tf": tf, "dir": dr, "ltype": "поглощение" if st["kind"] == "abs" else "истощение",
+                         "status": status, "r": r, "pnl": r * st["risk_pct"]})
+    return rows
 
 
 def gold_backtest_run(chat):
-    """Бэктест только золота на максимально возможной истории Twelve Data (в рамках суточного лимита)."""
+    """Бэктест только золота на максимуме истории PAXGUSDT (Binance): с реальным объёмом и delta."""
     global _bt_running
     try:
         cfg = gold_cfg()
         dirs = ["long", "short"] if cfg["dir"] == "both" else [cfg["dir"]]
-        avail = TD_CAP - td_state()["n"]
-        if avail < 15:
-            send(chat, f"🥇 Осталось слишком мало запросов Twelve Data на сегодня ({avail}). "
-                       f"Лимит обновится в 00:00 UTC.")
-            return
-        scale = 1.0 if avail >= 120 else (0.5 if avail >= 60 else 0.2)
-        need_lev = bool({"day", "week"} & set(cfg["levels"])) or bool(cfg.get("tz"))
-        rows, info, h1 = [], [], None
+        rows, info = [], []
         for tf in cfg["tfs"]:
-            df = td_history(tf, max(5000, int(BT_MAX[tf] * scale)))
+            df = bn_history(GOLDX, tf, BT_MAX[tf])
             n = len(df["t"])
-            if n < cfg["lvl_back"] + 80:
+            if n < cfg["vp_back"] + 120:
                 info.append(f"• {tf}: данных мало ({n} свечей)")
                 continue
             span = df["t"][-1] - df["t"][0]
-            htf = None
-            if cfg["trend"] != "off":
-                hms = HTF_MS[HTF[tf]]
-                hk = td_history(HTF[tf], min(20000, int(span / hms) + cfg["trend_ema"] * 2 + 30))
-                htf = (hk["t"], hk["c"], ema_series(hk["c"], cfg["trend_ema"]))
-            lev = None
-            if need_lev:
-                if tf == "1h":
-                    src = h1 = df
-                else:
-                    if h1 is None or h1["t"][0] > df["t"][0] - DAY:
-                        h1 = td_history("1h", min(40000, int(span / 3_600_000 * 0.75) + 200))
-                    src = h1
-                gm = gold_build_maps(src)
-                lev = lambda t, gm=gm: gold_levels(gm, t)
-            rows += bt_tf(df, tf, cfg, dirs, htf, lev, True)
-            info.append(f"• {tf}: {n} свечей ≈ {span / DAY:.0f} дн. "
-                        f"(с {datetime.fromtimestamp(df['t'][0] / 1000, TZ).strftime('%d.%m.%Y')})")
-        head = (f"🥇 <b>Бэктест золота</b> · максимум истории Twelve Data\n" + "\n".join(info) + "\n"
-                f"RR 1:{cfg['rr']:g} · вход: {fval('entry', cfg['entry'])} · "
-                f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}"
-                f"{' · цель-зона: вкл' if cfg.get('tz') else ''} · стоп {cfg['min_risk']:g}–{cfg['max_risk']:g}%\n"
-                f"Запросов Twelve Data сегодня: {td_state()['n']}/{TD_CAP}\n")
-        txt = bt_text(rows, head, cfg)
-        back = [[{"text": "🥇 Золото", "callback_data": "gm"}]]
-        send(chat, txt or head + "\nСигналов на истории не найдено — ослабь фильтры золота.", back)
+            tr = bt_gold_tf(df, tf, cfg, dirs)
+            rows += tr
+            info.append(f"• {tf}: {n} св. ≈ {span / DAY:.0f} дн. (с {datetime.fromtimestamp(df['t'][0] / 1000, TZ).strftime('%d.%m.%Y')})"
+                        f" → сделок {len(tr)}")
+        tp = "POC" if cfg["tp_mode"] == "poc" else f"1:{cfg['rr']:g}"
+        head = (f"🥇 <b>Бэктест золота</b> · максимум истории PAXG (Binance)\n" + "\n".join(info) + "\n"
+                f"Режим: {fval('mode', cfg['mode'])} · TP: {tp} · стоп {cfg['min_risk']:g}–{cfg['max_risk']:g}%\n")
+        cfg_t = dict(cfg)
+        cfg_t["rr"] = 2.0 if cfg["tp_mode"] == "poc" else cfg["rr"]
+        txt = bt_text(rows, head, cfg_t)
+        if txt and cfg["tp_mode"] == "poc":
+            txt = txt.replace("Безубыточный winrate при RR 1:2 ≈ 33%.", "Тейк в POC, RR у каждой сделки свой.")
+        send(chat, txt or head + "\nСигналов на истории не найдено: ослабь пороги поглощения или профиля.",
+             [[{"text": "🥇 Золото", "callback_data": "gm"}]])
     except Exception as e:
         traceback.print_exc()
         try:
@@ -1439,15 +1885,12 @@ def gold_backtest_run(chat):
 
 def start_gold_backtest(chat):
     global _bt_running
-    if not TD_KEY:
-        send(chat, "🥇 Нужен секрет TWELVEDATA_KEY в GitHub.")
-        return
     if _bt_running:
         send(chat, "🧪 Какой-то бэктест уже идёт, подожди результат.")
         return
     _bt_running = True
-    send(chat, "🥇 Бэктест золота запущен: качаю максимум истории (по 5000 свечей за запрос, с паузами "
-               "под лимит Twelve Data). Обычно 3–6 минут. Бот при этом работает как обычно.")
+    send(chat, "🥇 Бэктест золота запущен: качаю максимум истории PAXG с Binance по каждому таймфрейму. "
+               "Обычно 2–5 минут. Бот при этом работает как обычно.")
     threading.Thread(target=gold_backtest_run, args=(chat,), daemon=True).start()
 
 
@@ -1653,19 +2096,46 @@ def scfg(scope):
 def settings_page(group, scope="c"):
     g = scope == "g"
     items = [x for x in (GSPEC if g else SPEC) if x[3] == group]
-    txt = f"⚙️ <b>{'🥇 Золото' if g else 'Настройки'} · {GROUPS[group]}</b>\nНажми на параметр, чтобы изменить."
+    txt = f"⚙️ <b>{'🥇 Золото' if g else 'Настройки'} · {(GGROUPS if g else GROUPS)[group]}</b>\nНажми на параметр, чтобы изменить."
     if g:
         txt += "\nЭти настройки касаются только золота."
     pc, pg = ("gc", "gg") if g else ("c", "g")
     btns = [{"text": f"{lbl}: {fval(k, scfg(scope)[k])}", "callback_data": f"{pc}:{k}"}
             for k, lbl, _, _ in items]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    nav = [{"text": ("• " if gr == group else "") + n, "callback_data": f"{pg}:{gr}"} for gr, n in GROUPS.items()]
-    rows.append(nav[:2])
-    rows.append(nav[2:])
+    nav = [{"text": ("• " if gr == group else "") + n, "callback_data": f"{pg}:{gr}"}
+           for gr, n in (GGROUPS if g else GROUPS).items()]
+    step = 3 if g else 2
+    for i in range(0, len(nav), step):
+        rows.append(nav[i:i + step])
     rows.append([{"text": "♻️ По умолчанию", "callback_data": "gdefq" if g else "defq"},
                  {"text": "🥇 Золото" if g else "🏠 Меню", "callback_data": "gm" if g else "m"}])
     return txt, rows
+
+
+GOLD_HINT = {
+    "tfs": "Поток (объём/delta) берётся с Binance, поэтому лимитов на сканирование нет. Twelve Data тратится только "
+           "на пересчёт цены в XAUUSD при сигнале и на ведение сделок (5m-свечи, а при сделках на 1m — минутные).",
+    "mode": "Поглощение+свип+CVD — полный рецепт. Только поглощение — вход после подтверждающей свечи. "
+            "Истощение+свип+CVD — истощение само по себе слабо, поэтому нужны свип и дивергенция CVD.",
+    "tp_mode": "POC — цель в уровне максимального объёма профиля. По RR — фиксированное соотношение.",
+    "min_rr": "Если до POC слишком близко (RR ниже порога), сделка пропускается.",
+    "abs_n": "Сколько свечей подряд считаем кластером «цена стоит».",
+    "vol_k": "Поглощение: средний объём кластера во столько раз выше среднего за 20 свечей до него.",
+    "flat_atr": "«Нет движения»: весь диапазон кластера не больше ATR × это число.",
+    "delta_min": "Поглощение: доля delta от объёма кластера, минимум в сторону продавцов (для SHORT — покупателей).",
+    "exh_k": "Истощение: объём кластера не выше среднего × это число.",
+    "exh_fade": "Истощение: средняя |delta| в кластере не выше этой доли от |delta| на сливе.",
+    "flush_n": "Сколько свечей перед кластером смотрим на слив.",
+    "flush_atr": "Минимальный размер слива перед кластером в ATR.",
+    "vp_back": "Сколько свечей до кластера берём в профиль объёма (для VAL, VAH и POC).",
+    "va_pct": "Какую долю объёма охватывает Value Area вокруг POC.",
+    "need_val": "Кластер должен быть у нижней границы зоны стоимости (для SHORT — у верхней).",
+    "val_tol": "Насколько выше VAL (в ATR) может быть нижняя точка кластера.",
+    "sweep_vol": "Свип идёт на малых принтах: объём свечи свипа не выше среднего × это число.",
+    "need_cvd": "CVD должен сделать более высокий минимум, пока цена обновляет минимум (для SHORT зеркально).",
+    "setup_back": "Сколько свечей может пройти между концом кластера и свипом.",
+}
 
 
 def option_page(key, scope="c"):
@@ -1683,9 +2153,8 @@ def option_page(key, scope="c"):
                 for i, o in enumerate(opts)]
     if g:
         txt = txt.replace("⚙️", "🥇", 1)
-        if key == "tfs":
-            txt += ("\n\n⚠️ 1m тратит ~1400 запросов Twelve Data в сутки: бесплатного лимита (750) хватит "
-                    "примерно на 12 часов, потом золото до 00:00 UTC не сканируется. 5m ≈ 280, 15m ≈ 95, 1h ≈ 24, 4h ≈ 6, 1d ≈ 1.")
+        if key in GOLD_HINT:
+            txt += "\n\n" + GOLD_HINT[key]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     rows.append([{"text": "◀️ Назад", "callback_data": f"{'gg' if g else 'g'}:{grp}"}])
     return txt, rows
@@ -1694,22 +2163,35 @@ def option_page(key, scope="c"):
 def gold_menu():
     g, c = S["gset"], S["settings"]
     n_g = sum(1 for t in active() if t["sym"] == GOLD)
-    txt = (f"🥇 <b>Золото · XAUUSD (как в MT5)</b>\n\n{gold_line()}\n"
+    tp = "POC" if g["tp_mode"] == "poc" else f"1:{g['rr']:g}"
+    txt = (f"🥇 <b>Золото · XAUUSD (как в MT5) · order flow</b>\n\n{gold_line()}\n"
            f"TF: {', '.join(g['tfs'])} · {DIR_RU[g['dir']]}\n"
-           f"Уровни: {fval('levels', g['levels'])}\n"
-           f"Вход: {fval('entry', g['entry'])} · SL за sweep · TP 1:{g['rr']:g}\n"
-           f"Стоп: {g['min_risk']:g}–{g['max_risk']:g}% · Цель-зона: "
-           f"{'🟢 вкл' if g.get('tz') else '⚪ выкл'}\n"
+           f"Режим: {fval('mode', g['mode'])}\n"
+           f"SL за low свипа · TP: {tp} · стоп {g['min_risk']:g}–{g['max_risk']:g}%\n"
            f"Активных сделок по золоту: {n_g}\n\n"
-           f"Настройки золота не влияют на крипту.")
+           f"Поток (объём, delta, CVD) — по PAXG (Binance), цены — XAUUSD. Настройки золота не влияют на крипту.")
     rows = [
         [{"text": "🥇 Золото: " + ("✅ ВКЛ" if c.get("gold") else "❌ ВЫКЛ"), "callback_data": "gold"}],
         [{"text": "⚙️ Настройки золота", "callback_data": "gg:strat"}],
-        [{"text": "🎯 Цель-зона: " + ("✅ ВКЛ" if g.get("tz") else "❌ ВЫКЛ"), "callback_data": "gtz"}],
         [{"text": "🧪 Бэктест золота (макс. история)", "callback_data": "gbt"}],
-        [{"text": "🏠 Меню", "callback_data": "m"}],
+        [{"text": "ℹ️ О стратегии золота", "callback_data": "gabout"}, {"text": "🏠 Меню", "callback_data": "m"}],
     ]
     return txt, rows
+
+
+GOLD_ABOUT = (
+    "ℹ️ <b>Золото: absorption / exhaustion (order flow)</b>\n\n"
+    "<b>Поглощение</b> — высокий объём при почти неподвижной цене: продавцы бьют по bid, delta глубоко в минус, "
+    "но крупный лимитный покупатель всё забирает и ловит агрессивных продавцов.\n"
+    "<b>Истощение</b> — низкий объём при неподвижной цене: продавцы перестали приходить, принты мельчают, "
+    "delta затухает, толкать цену некому.\n"
+    "Поглощение значит «кто-то останавливает движение», истощение — «движение никто не толкает».\n\n"
+    "<b>Как торгуем LONG:</b> слив к VAL (нижняя граница зоны стоимости) → поглощение → свип лоя на малых "
+    "принтах → CVD higher low → вход, SL под low, цель — POC. SHORT зеркально: VAH, поглощение покупок, "
+    "свип хая, CVD lower high, цель POC.\n\n"
+    "<b>Данные.</b> У спот-золота XAU/USD нет объёма и delta, поэтому поток считается по PAXG на Binance "
+    "(delta = покупки − продажи тейкеров), а уровни пересчитываются на XAUUSD по текущей разнице цен. "
+    "Поэтому это приближение к потоку XAUUSD, а не сам поток MT5.")
 
 
 ABOUT = ("ℹ️ <b>Стратегия</b>\n\n"
@@ -1824,7 +2306,7 @@ def on_callback(q):
                  [[{"text": "Да", "callback_data": "gdefy" if g else "defy"},
                    {"text": "Нет", "callback_data": "gg:strat" if g else "g:strat"}]])
         elif d == "gdefy":
-            S["gset"] = {**GOLD_DEFAULTS, "tz": S["gset"].get("tz", False)}
+            S["gset"] = dict(GOLD_DEFAULTS)
             show(chat, mid, *settings_page("strat", "g"))
             note = "Сброшено"
         elif d == "defy":
@@ -1847,10 +2329,8 @@ def on_callback(q):
             else:
                 note = "Золото включено" if S["settings"]["gold"] else "Золото выключено"
             show(chat, mid, *gold_menu())
-        elif d == "gtz":
-            S["gset"]["tz"] = not S["gset"].get("tz", False)
-            note = "Цель-зона золота " + ("включена" if S["gset"]["tz"] else "выключена")
-            show(chat, mid, *gold_menu())
+        elif d == "gabout":
+            show(chat, mid, GOLD_ABOUT, [[{"text": "◀️ Назад", "callback_data": "gm"}]])
         elif d == "gbt":
             start_gold_backtest(chat)
         elif d == "tog":
