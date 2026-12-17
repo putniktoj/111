@@ -51,9 +51,9 @@ DEFAULTS = {
     "top": 100, "min_vol": 5, "max_open": 15, "expiry": 6,
     "chart": True, "n_close": True, "n_fill": True, "bt_coins": 20,
     "tz": False,  # цель-зона (тумблер в главном меню)
-    "gold": False, "gold_tfs": ["15m", "1h"], "gold_min_risk": 0.05, "gold_max_risk": 0.5,
+    "gold": False,
 }
-MULTI = {"tfs", "levels", "gold_tfs"}
+MULTI = {"tfs", "levels"}
 # (key, подпись, варианты, группа)
 SPEC = [
     ("tfs", "Таймфреймы", ["5m", "15m", "30m", "1h", "2h", "4h"], "strat"),
@@ -77,9 +77,6 @@ SPEC = [
     ("trend", "Фильтр тренда", ["off", "with", "with*"], "filt"),
     ("trend_ema", "EMA тренда", [20, 50, 100], "filt"),
     ("min_room", "Мин. место до уровня", [0, 1.0, 1.5, 2.0], "filt"),
-    ("gold_tfs", "🥇 Золото: таймфреймы", ["5m", "15m", "30m", "1h", "4h"], "bot"),
-    ("gold_min_risk", "🥇 Золото: мин. стоп %", [0.03, 0.05, 0.08, 0.1, 0.15], "bot"),
-    ("gold_max_risk", "🥇 Золото: макс. стоп %", [0.3, 0.5, 1.0, 2.0], "bot"),
     ("top", "Монет в живом сканере", [30, 50, 100, 150, 200], "bot"),
     ("min_vol", "Мин. объём 24ч $M", [1, 5, 20, 50], "bot"),
     ("max_open", "Макс. активных", [5, 10, 15, 30], "bot"),
@@ -90,6 +87,14 @@ SPEC = [
     ("bt_coins", "Монет в бэктесте", [10, 20, 30, 50, 100], "bot"),
 ]
 SPEC_D = {k: (lbl, opts, grp) for k, lbl, opts, grp in SPEC}
+# Золото: те же настройки, что у крипты, но отдельные (кроме крипто-специфичных: монеты, объём, лимиты)
+GOLD_KEYS = ["tfs", "dir", "rr", "entry", "sl_buf", "be_at", "min_risk", "max_risk",
+             "levels", "pivot", "lvl_back", "lvl_age", "eq_tol", "liq",
+             "closeback", "min_pierce", "wick_min", "trend", "trend_ema", "min_room",
+             "expiry", "chart", "n_close", "n_fill"]
+GSPEC = [x for x in SPEC if x[0] in GOLD_KEYS]
+GOLD_DEFAULTS = {k: DEFAULTS[k] for k in GOLD_KEYS}
+GOLD_DEFAULTS.update(tfs=["15m", "1h"], min_risk=0.05, max_risk=0.5, vol_mult=0, tz=False)
 GROUPS = {"strat": "📐 Основное", "lvl": "🧱 Уровни", "filt": "🔎 Фильтры", "bot": "🤖 Бот"}
 DIR_RU = {"both": "LONG+SHORT", "long": "только LONG", "short": "только SHORT"}
 RU = {
@@ -130,7 +135,7 @@ def fval(k, v):
 # ----------------------------------------------------------------- состояние
 S = {"settings": dict(DEFAULTS), "owner": None, "trades": [], "seen": {},
      "offset": 0, "next_id": 1, "scan_on": True, "last_candle": {}, "stats_from": {},
-     "watch": []}
+     "watch": [], "gset": dict(GOLD_DEFAULTS)}
 _last_saved = ""
 _last_commit = 0.0
 _univ = {"t": 0, "key": None, "syms": []}
@@ -147,7 +152,15 @@ def load_state():
         try:
             d = json.load(open(STATE_FILE, encoding="utf-8"))
             S.update(d)
-            S["settings"] = {**DEFAULTS, **d.get("settings", {})}
+            old = d.get("settings", {})
+            S["settings"] = {**DEFAULTS, **old}
+            g = dict(GOLD_DEFAULTS)
+            if "gset" not in d:  # перенос со старых настроек золота
+                for ok_, nk in (("gold_tfs", "tfs"), ("gold_min_risk", "min_risk"), ("gold_max_risk", "max_risk")):
+                    if ok_ in old:
+                        g[nk] = old[ok_]
+            g.update(d.get("gset", {}))
+            S["gset"] = g
         except Exception:
             traceback.print_exc()
     _last_saved = json.dumps(S, sort_keys=True)
@@ -284,6 +297,50 @@ def td_klines(tf, limit=300, start=None):
         for k, f in (("o", "open"), ("h", "high"), ("l", "low"), ("c", "close")):
             out[k].append(float(v[f]))
         out["v"].append(float(v.get("volume") or 0))
+    return out
+
+
+def _td_parse(vals, ms):
+    now = time.time() * 1000
+    out = {"t": [], "o": [], "h": [], "l": [], "c": [], "v": [], "gold": True}
+    for v in vals:
+        dts = v["datetime"] if len(v["datetime"]) > 10 else v["datetime"] + " 00:00:00"
+        ts = int(datetime.strptime(dts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+        if ts + ms > now:
+            continue
+        out["t"].append(ts)
+        for k, f in (("o", "open"), ("h", "high"), ("l", "low"), ("c", "close")):
+            out[k].append(float(v[f]))
+        out["v"].append(float(v.get("volume") or 0))
+    return out
+
+
+def td_history(tf, max_bars, pause=9.0):
+    """История золота постранично (до 5000 свечей за запрос). Пауза держит нас под лимитом 8 запросов/мин."""
+    ms = ALL_MS[tf]
+    out = {"t": [], "o": [], "h": [], "l": [], "c": [], "v": [], "gold": True}
+    end = None
+    while len(out["t"]) < max_bars:
+        n = min(5000, max_bars - len(out["t"]))
+        p = {"symbol": "XAU/USD", "interval": TD_INT[tf], "outputsize": n, "timezone": "UTC", "order": "ASC"}
+        if end:
+            p["end_date"] = end
+        try:
+            j = td_get("/time_series", p)
+        except RuntimeError:
+            if out["t"]:
+                break  # данных глубже нет или упёрлись в лимит — берём что есть
+            raise
+        vals = j.get("values", [])
+        page = _td_parse(vals, ms)
+        if not page["t"] or (out["t"] and page["t"][-1] >= out["t"][0]):
+            break
+        for k in ("t", "o", "h", "l", "c", "v"):
+            out[k] = page[k] + out[k]
+        if len(vals) < n:
+            break
+        end = datetime.fromtimestamp(page["t"][0] / 1000 - 1, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        time.sleep(pause)
     return out
 
 
@@ -441,9 +498,10 @@ def gold_levels(maps, t):
     return ex
 
 
-def gold_cfg(cfg):
-    c = dict(cfg)
-    c["min_risk"], c["max_risk"] = cfg["gold_min_risk"], cfg["gold_max_risk"]
+def gold_cfg(cfg=None):
+    """Полные настройки золота: общие значения + собственный набор золота (приоритет у золота)."""
+    c = dict(S["settings"])
+    c.update(S["gset"])
     return c
 
 
@@ -1063,7 +1121,7 @@ def scan(tfs=None, manual=False):
     busy = {(t["sym"], t["tf"]) for t in active()}
     jobs = [(sym, tf) for tf in tfs if tf in cfg["tfs"] for sym in syms if (sym, tf) not in busy]
     if gold_on():
-        jobs += [(GOLD, tf) for tf in tfs if tf in cfg["gold_tfs"] and (GOLD, tf) not in busy]
+        jobs += [(GOLD, tf) for tf in tfs if tf in S["gset"]["tfs"] and (GOLD, tf) not in busy]
     limit = min(1000, cfg["lvl_back"] + 60)
 
     def work(job):
@@ -1075,7 +1133,7 @@ def scan(tfs=None, manual=False):
                 return None
             ex = get_ex(sym, df, c)
             res = []
-            for dr in dirs:
+            for dr in (["long", "short"] if c["dir"] == "both" else [c["dir"]]):
                 dd = to_long(df, dr)
                 st = analyze(dd, len(dd["c"]) - 1, make_pv(dd, c["pivot"]), ex_long(ex, dr), c)
                 if st:
@@ -1157,13 +1215,52 @@ def bt_trend_ok(htf, hms, t_close, dr, ltype, cfg):
     return cs[i] > em[i] if dr == "long" else cs[i] < em[i]
 
 
+def bt_tf(df, tf, cfg, dirs, htf, lev, gold):
+    """Бэктест одного актива на одном таймфрейме. Возвращает список сделок."""
+    rows = []
+    n = len(df["t"])
+    for dr in dirs:
+        dd = to_long(df, dr)
+        pv = make_pv(dd, cfg["pivot"])
+        busy = -1
+        for s in range(max(cfg["lvl_back"], 60), n - 1):
+            if s <= busy:
+                continue
+            ex = ex_long(lev(df["t"][s]), dr) if lev else {}
+            st = analyze(dd, s, pv, ex, cfg)
+            if not st or not bt_trend_ok(htf, HTF_MS[HTF[tf]], df["t"][s] + TF_MS[tf],
+                                         dr, st["ltype"], cfg):
+                continue
+            if st.get("confirm"):
+                k = s + 1
+                if k >= n - 1:
+                    continue
+                ex2 = ex_long(lev(df["t"][k]), dr) if lev else {}
+                st2 = confirm_long(dd, k, {**st, "s": s}, pv, ex2, cfg)
+                busy = k
+                if not st2:
+                    continue
+                status, r, end = sim_long(dd, k + 1, st2, cfg, False)
+            else:
+                st2 = st
+                pend = cfg["entry"] == "mid" and st2["entry"] < dd["c"][s] - 1e-12
+                status, r, end = sim_long(dd, s + 1, st2, cfg, pend)
+            busy = end
+            if status in ("cancel", "open"):
+                continue
+            rows.append({"tf": tf, "dir": dr, "ltype": st["ltype"], "status": status,
+                         "asset": "🥇 золото" if gold else "🪙 крипта",
+                         "r": r, "pnl": r * st2["risk_pct"]})
+    return rows
+
+
 def bt_one(sym, cfg, dirs, need_dw):
     """Бэктест одной монеты. Возвращает (сделки, были_ли_данные)."""
     rows, ok = [], False
     gold = sym == GOLD
-    tfs = cfg["gold_tfs"] if gold else cfg["tfs"]
     if gold:
         cfg = gold_cfg(cfg)
+    tfs = cfg["tfs"]
     try:
         lev = None
         if need_dw:
@@ -1188,38 +1285,7 @@ def bt_one(sym, cfg, dirs, need_dw):
                 hl = min(1000, int(1000 * TF_MS[tf] / HTF_MS[HTF[tf]]) + cfg["trend_ema"] * 2 + 20)
                 hk = klines(sym, HTF[tf], limit=hl)
                 htf = (hk["t"], hk["c"], ema_series(hk["c"], cfg["trend_ema"]))
-            for dr in dirs:
-                dd = to_long(df, dr)
-                pv = make_pv(dd, cfg["pivot"])
-                busy = -1
-                for s in range(max(cfg["lvl_back"], 60), n - 1):
-                    if s <= busy:
-                        continue
-                    ex = ex_long(lev(df["t"][s]), dr) if lev else {}
-                    st = analyze(dd, s, pv, ex, cfg)
-                    if not st or not bt_trend_ok(htf, HTF_MS[HTF[tf]], df["t"][s] + TF_MS[tf],
-                                                 dr, st["ltype"], cfg):
-                        continue
-                    if st.get("confirm"):
-                        k = s + 1
-                        if k >= n - 1:
-                            continue
-                        ex2 = ex_long(lev(df["t"][k]), dr) if lev else {}
-                        st2 = confirm_long(dd, k, {**st, "s": s}, pv, ex2, cfg)
-                        busy = k
-                        if not st2:
-                            continue
-                        status, r, end = sim_long(dd, k + 1, st2, cfg, False)
-                    else:
-                        st2 = st
-                        pend = cfg["entry"] == "mid" and st2["entry"] < dd["c"][s] - 1e-12
-                        status, r, end = sim_long(dd, s + 1, st2, cfg, pend)
-                    busy = end
-                    if status in ("cancel", "open"):
-                        continue
-                    rows.append({"tf": tf, "dir": dr, "ltype": st["ltype"], "status": status,
-                                 "asset": "🥇 золото" if gold else "🪙 крипта",
-                                 "r": r, "pnl": r * st2["risk_pct"]})
+            rows += bt_tf(df, tf, cfg, dirs, htf, lev, gold)
     except Exception:
         traceback.print_exc()
     return rows, ok
@@ -1240,35 +1306,39 @@ def bt_line(c):
     return (f"{c['n']} сд · WR {c['wr']:.0f}% · {c['R']:+.1f}R ({c['pnl']:+.1f}%) · PF {pf}")
 
 
+def bt_text(rows, head, cfg):
+    c = calc(rows)
+    if not c:
+        return None
+    txt = head + f"\n<b>Итого:</b> {bt_line(c)}\n(✅ {c['w']} / ❌ {c['l']} / ➖ {c['be']})\n"
+    for key, title in (("tf", "⏱ ТФ"), ("dir", "↕️ Сторона"), ("ltype", "🧱 Уровень")):
+        vals = sorted({r[key] for r in rows})
+        if len(vals) > 1 or key == "ltype":
+            txt += f"\n{title}:\n"
+            for v in vals:
+                cc = calc([r for r in rows if r[key] == v])
+                txt += f"• {RU['levels'].get(v, v) if key == 'ltype' else v}: {bt_line(cc)}\n"
+    be_wr = 100 / (1 + cfg["rr"])
+    return txt + (f"\nБезубыточный winrate при RR 1:{cfg['rr']:g} ≈ {be_wr:.0f}%. "
+                  f"Свеча с касанием и SL, и TP считается стопом, комиссии не учтены.")
+
+
 def backtest_run(chat):
     global _bt_running
     try:
         cfg = dict(S["settings"])
         syms = bt_universe(cfg["bt_coins"])
-        if gold_on():
-            syms = [GOLD] + syms
         rows, tested = backtest_rows(cfg, syms)
         days = ", ".join(f"{tf}≈{1000 * TF_MS[tf] / DAY:.0f}д" for tf in cfg["tfs"])
-        head = (f"🧪 <b>Бэктест</b> · монет: {tested} из {len(syms)} (запрошено: {cfg['bt_coins']}) · "
+        head = (f"🧪 <b>Бэктест крипты</b> · монет: {tested} из {len(syms)} (запрошено: {cfg['bt_coins']}) · "
                 f"история: {days}\n"
                 f"RR 1:{cfg['rr']:g} · вход: {fval('entry', cfg['entry'])} · "
                 f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}"
                 f"{' · цель-зона: вкл' if cfg.get('tz') else ''}\n")
-        c = calc(rows)
-        if not c:
+        txt = bt_text(rows, head, cfg)
+        if not txt:
             send(chat, head + "\nСигналов на истории не найдено — ослабь фильтры.")
             return
-        txt = head + f"\n<b>Итого:</b> {bt_line(c)}\n(✅ {c['w']} / ❌ {c['l']} / ➖ {c['be']})\n"
-        for key, title in (("asset", "📦 Актив"), ("tf", "⏱ ТФ"), ("dir", "↕️ Сторона"), ("ltype", "🧱 Уровень")):
-            vals = sorted({r[key] for r in rows})
-            if len(vals) > 1 or key == "ltype":
-                txt += f"\n{title}:\n"
-                for v in vals:
-                    cc = calc([r for r in rows if r[key] == v])
-                    txt += f"• {RU['levels'].get(v, v) if key == 'ltype' else v}: {bt_line(cc)}\n"
-        be_wr = 100 / (1 + cfg["rr"])
-        txt += (f"\nБезубыточный winrate при RR 1:{cfg['rr']:g} ≈ {be_wr:.0f}%. "
-                f"Свеча с касанием и SL, и TP считается стопом, комиссии не учтены.")
         send(chat, txt, [[{"text": "🏠 Меню", "callback_data": "m"}]])
     except Exception as e:
         traceback.print_exc()
@@ -1278,6 +1348,80 @@ def backtest_run(chat):
             pass
     finally:
         _bt_running = False
+
+
+BT_MAX = {"5m": 40000, "15m": 40000, "30m": 40000, "1h": 40000, "2h": 30000, "4h": 20000}
+
+
+def gold_backtest_run(chat):
+    """Бэктест только золота на максимально возможной истории Twelve Data (в рамках суточного лимита)."""
+    global _bt_running
+    try:
+        cfg = gold_cfg()
+        dirs = ["long", "short"] if cfg["dir"] == "both" else [cfg["dir"]]
+        avail = TD_CAP - td_state()["n"]
+        if avail < 15:
+            send(chat, f"🥇 Осталось слишком мало запросов Twelve Data на сегодня ({avail}). "
+                       f"Лимит обновится в 00:00 UTC.")
+            return
+        scale = 1.0 if avail >= 120 else (0.5 if avail >= 60 else 0.2)
+        need_lev = bool({"day", "week"} & set(cfg["levels"])) or bool(cfg.get("tz"))
+        rows, info, h1 = [], [], None
+        for tf in cfg["tfs"]:
+            df = td_history(tf, max(5000, int(BT_MAX[tf] * scale)))
+            n = len(df["t"])
+            if n < cfg["lvl_back"] + 80:
+                info.append(f"• {tf}: данных мало ({n} свечей)")
+                continue
+            span = df["t"][-1] - df["t"][0]
+            htf = None
+            if cfg["trend"] != "off":
+                hms = HTF_MS[HTF[tf]]
+                hk = td_history(HTF[tf], min(20000, int(span / hms) + cfg["trend_ema"] * 2 + 30))
+                htf = (hk["t"], hk["c"], ema_series(hk["c"], cfg["trend_ema"]))
+            lev = None
+            if need_lev:
+                if tf == "1h":
+                    src = h1 = df
+                else:
+                    if h1 is None or h1["t"][0] > df["t"][0] - DAY:
+                        h1 = td_history("1h", min(40000, int(span / 3_600_000 * 0.75) + 200))
+                    src = h1
+                gm = gold_build_maps(src)
+                lev = lambda t, gm=gm: gold_levels(gm, t)
+            rows += bt_tf(df, tf, cfg, dirs, htf, lev, True)
+            info.append(f"• {tf}: {n} свечей ≈ {span / DAY:.0f} дн. "
+                        f"(с {datetime.fromtimestamp(df['t'][0] / 1000, TZ).strftime('%d.%m.%Y')})")
+        head = (f"🥇 <b>Бэктест золота</b> · максимум истории Twelve Data\n" + "\n".join(info) + "\n"
+                f"RR 1:{cfg['rr']:g} · вход: {fval('entry', cfg['entry'])} · "
+                f"уровни: {fval('levels', cfg['levels'])} · тренд: {fval('trend', cfg['trend'])}"
+                f"{' · цель-зона: вкл' if cfg.get('tz') else ''} · стоп {cfg['min_risk']:g}–{cfg['max_risk']:g}%\n"
+                f"Запросов Twelve Data сегодня: {td_state()['n']}/{TD_CAP}\n")
+        txt = bt_text(rows, head, cfg)
+        back = [[{"text": "🥇 Золото", "callback_data": "gm"}]]
+        send(chat, txt or head + "\nСигналов на истории не найдено — ослабь фильтры золота.", back)
+    except Exception as e:
+        traceback.print_exc()
+        try:
+            send(chat, f"Бэктест золота упал: {e}")
+        except Exception:
+            pass
+    finally:
+        _bt_running = False
+
+
+def start_gold_backtest(chat):
+    global _bt_running
+    if not TD_KEY:
+        send(chat, "🥇 Нужен секрет TWELVEDATA_KEY в GitHub.")
+        return
+    if _bt_running:
+        send(chat, "🧪 Какой-то бэктест уже идёт, подожди результат.")
+        return
+    _bt_running = True
+    send(chat, "🥇 Бэктест золота запущен: качаю максимум истории (по 5000 свечей за запрос, с паузами "
+               "под лимит Twelve Data). Обычно 3–6 минут. Бот при этом работает как обычно.")
+    threading.Thread(target=gold_backtest_run, args=(chat,), daemon=True).start()
 
 
 def start_backtest(chat):
@@ -1449,7 +1593,7 @@ def gold_line():
         return "Золото (XAUUSD): ⚪ выключено"
     if not TD_KEY:
         return "Золото (XAUUSD): ⚠️ нет секрета TWELVEDATA_KEY"
-    return (f"Золото (XAUUSD): 🟢 {', '.join(c['gold_tfs'])} · "
+    return (f"Золото (XAUUSD): 🟢 {', '.join(S['gset']['tfs'])} · "
             f"запросов Twelve Data сегодня: {td_state()['n']}/{TD_CAP}")
 
 
@@ -1469,38 +1613,72 @@ def main_menu():
         [{"text": "🔍 Скан сейчас", "callback_data": "scan"},
          {"text": "⏸ Пауза" if S["scan_on"] else "▶️ Включить", "callback_data": "tog"}],
         [{"text": "🎯 Цель-зона: " + ("✅ ВКЛ" if c.get("tz") else "❌ ВЫКЛ"), "callback_data": "tz"},
-         {"text": "🥇 Золото: " + ("✅ ВКЛ" if c.get("gold") else "❌ ВЫКЛ"), "callback_data": "gold"}],
+         {"text": "🥇 Золото " + ("✅" if c.get("gold") else "❌"), "callback_data": "gm"}],
         [{"text": "🧪 Бэктест", "callback_data": "bt"}, {"text": "ℹ️ О стратегии", "callback_data": "about"}],
     ]
     return txt, rows
 
 
-def settings_page(group):
-    items = [x for x in SPEC if x[3] == group]
-    txt = f"⚙️ <b>Настройки · {GROUPS[group]}</b>\nНажми на параметр, чтобы изменить."
-    btns = [{"text": f"{lbl}: {fval(k, S['settings'][k])}", "callback_data": f"c:{k}"}
+def scfg(scope):
+    return S["gset"] if scope == "g" else S["settings"]
+
+
+def settings_page(group, scope="c"):
+    g = scope == "g"
+    items = [x for x in (GSPEC if g else SPEC) if x[3] == group]
+    txt = f"⚙️ <b>{'🥇 Золото' if g else 'Настройки'} · {GROUPS[group]}</b>\nНажми на параметр, чтобы изменить."
+    if g:
+        txt += "\nЭти настройки касаются только золота."
+    pc, pg = ("gc", "gg") if g else ("c", "g")
+    btns = [{"text": f"{lbl}: {fval(k, scfg(scope)[k])}", "callback_data": f"{pc}:{k}"}
             for k, lbl, _, _ in items]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    nav = [{"text": ("• " if g == group else "") + n, "callback_data": f"g:{g}"} for g, n in GROUPS.items()]
+    nav = [{"text": ("• " if gr == group else "") + n, "callback_data": f"{pg}:{gr}"} for gr, n in GROUPS.items()]
     rows.append(nav[:2])
     rows.append(nav[2:])
-    rows.append([{"text": "♻️ По умолчанию", "callback_data": "defq"}, {"text": "🏠 Меню", "callback_data": "m"}])
+    rows.append([{"text": "♻️ По умолчанию", "callback_data": "gdefq" if g else "defq"},
+                 {"text": "🥇 Золото" if g else "🏠 Меню", "callback_data": "gm" if g else "m"}])
     return txt, rows
 
 
-def option_page(key):
+def option_page(key, scope="c"):
+    g = scope == "g"
     lbl, opts, grp = SPEC_D[key]
-    cur = S["settings"][key]
+    cur = scfg(scope)[key]
+    pt, pv_ = ("gt", "gv") if g else ("t", "v")
     if key in MULTI:
         txt = f"⚙️ <b>{lbl}</b>\nМожно выбрать несколько. Сейчас: {fval(key, cur)}"
         btns = [{"text": ("✅ " if o in cur else "▫️ ") + RU.get(key, {}).get(o, str(o)),
-                 "callback_data": f"t:{key}:{i}"} for i, o in enumerate(opts)]
+                 "callback_data": f"{pt}:{key}:{i}"} for i, o in enumerate(opts)]
     else:
         txt = f"⚙️ <b>{lbl}</b>\nСейчас: {fval(key, cur)}"
-        btns = [{"text": ("✔ " if o == cur else "") + fval(key, o), "callback_data": f"v:{key}:{i}"}
+        btns = [{"text": ("✔ " if o == cur else "") + fval(key, o), "callback_data": f"{pv_}:{key}:{i}"}
                 for i, o in enumerate(opts)]
+    if g:
+        txt = txt.replace("⚙️", "🥇", 1)
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
-    rows.append([{"text": "◀️ Назад", "callback_data": f"g:{grp}"}])
+    rows.append([{"text": "◀️ Назад", "callback_data": f"{'gg' if g else 'g'}:{grp}"}])
+    return txt, rows
+
+
+def gold_menu():
+    g, c = S["gset"], S["settings"]
+    n_g = sum(1 for t in active() if t["sym"] == GOLD)
+    txt = (f"🥇 <b>Золото · XAUUSD (как в MT5)</b>\n\n{gold_line()}\n"
+           f"TF: {', '.join(g['tfs'])} · {DIR_RU[g['dir']]}\n"
+           f"Уровни: {fval('levels', g['levels'])}\n"
+           f"Вход: {fval('entry', g['entry'])} · SL за sweep · TP 1:{g['rr']:g}\n"
+           f"Стоп: {g['min_risk']:g}–{g['max_risk']:g}% · Цель-зона: "
+           f"{'🟢 вкл' if g.get('tz') else '⚪ выкл'}\n"
+           f"Активных сделок по золоту: {n_g}\n\n"
+           f"Настройки золота не влияют на крипту.")
+    rows = [
+        [{"text": "🥇 Золото: " + ("✅ ВКЛ" if c.get("gold") else "❌ ВЫКЛ"), "callback_data": "gold"}],
+        [{"text": "⚙️ Настройки золота", "callback_data": "gg:strat"}],
+        [{"text": "🎯 Цель-зона: " + ("✅ ВКЛ" if g.get("tz") else "❌ ВЫКЛ"), "callback_data": "gtz"}],
+        [{"text": "🧪 Бэктест золота (макс. история)", "callback_data": "gbt"}],
+        [{"text": "🏠 Меню", "callback_data": "m"}],
+    ]
     return txt, rows
 
 
@@ -1583,20 +1761,24 @@ def on_callback(q):
             show(chat, mid, *hist_page(int(d[2:])))
         elif d == "csv":
             tg("sendDocument", {"chat_id": chat}, files={"document": ("history.csv", csv_bytes())})
-        elif d.startswith("g:"):
-            show(chat, mid, *settings_page(d[2:]))
-        elif d.startswith("c:"):
-            show(chat, mid, *option_page(d[2:]))
-        elif d.startswith("v:"):
+        elif d.startswith(("g:", "gg:")):
+            sc, grp = ("g", d[3:]) if d.startswith("gg:") else ("c", d[2:])
+            show(chat, mid, *settings_page(grp, sc))
+        elif d.startswith(("c:", "gc:")):
+            sc, key = ("g", d[3:]) if d.startswith("gc:") else ("c", d[2:])
+            show(chat, mid, *option_page(key, sc))
+        elif d.startswith(("v:", "gv:")):
+            sc = "g" if d.startswith("gv:") else "c"
             _, k, i = d.split(":")
-            S["settings"][k] = SPEC_D[k][1][int(i)]
+            scfg(sc)[k] = SPEC_D[k][1][int(i)]
             _univ["key"] = None
-            show(chat, mid, *option_page(k))
+            show(chat, mid, *option_page(k, sc))
             note = "Сохранено"
-        elif d.startswith("t:"):
+        elif d.startswith(("t:", "gt:")):
+            sc = "g" if d.startswith("gt:") else "c"
             _, k, i = d.split(":")
             o = SPEC_D[k][1][int(i)]
-            cur = list(S["settings"][k])
+            cur = list(scfg(sc)[k])
             if o in cur:
                 if len(cur) > 1:
                     cur.remove(o)
@@ -1604,11 +1786,17 @@ def on_callback(q):
                     note = "Нужен минимум один"
             else:
                 cur.append(o)
-            S["settings"][k] = [x for x in SPEC_D[k][1] if x in cur]
-            show(chat, mid, *option_page(k))
-        elif d == "defq":
-            show(chat, mid, "Сбросить все настройки по умолчанию?",
-                 [[{"text": "Да", "callback_data": "defy"}, {"text": "Нет", "callback_data": "g:strat"}]])
+            scfg(sc)[k] = [x for x in SPEC_D[k][1] if x in cur]
+            show(chat, mid, *option_page(k, sc))
+        elif d in ("defq", "gdefq"):
+            g = d == "gdefq"
+            show(chat, mid, f"Сбросить {'настройки золота' if g else 'все настройки'} по умолчанию?",
+                 [[{"text": "Да", "callback_data": "gdefy" if g else "defy"},
+                   {"text": "Нет", "callback_data": "gg:strat" if g else "g:strat"}]])
+        elif d == "gdefy":
+            S["gset"] = {**GOLD_DEFAULTS, "tz": S["gset"].get("tz", False)}
+            show(chat, mid, *settings_page("strat", "g"))
+            note = "Сброшено"
         elif d == "defy":
             keep = {k: S["settings"].get(k, DEFAULTS[k]) for k in ("tz", "gold")}
             S["settings"] = dict(DEFAULTS)
@@ -1620,13 +1808,21 @@ def on_callback(q):
             S["settings"]["tz"] = not S["settings"].get("tz", False)
             note = "Цель-зона включена" if S["settings"]["tz"] else "Цель-зона выключена"
             show(chat, mid, *main_menu())
+        elif d == "gm":
+            show(chat, mid, *gold_menu())
         elif d == "gold":
             S["settings"]["gold"] = not S["settings"].get("gold", False)
             if S["settings"]["gold"] and not TD_KEY:
                 note = "Нужен секрет TWELVEDATA_KEY"
             else:
                 note = "Золото включено" if S["settings"]["gold"] else "Золото выключено"
-            show(chat, mid, *main_menu())
+            show(chat, mid, *gold_menu())
+        elif d == "gtz":
+            S["gset"]["tz"] = not S["gset"].get("tz", False)
+            note = "Цель-зона золота " + ("включена" if S["gset"]["tz"] else "выключена")
+            show(chat, mid, *gold_menu())
+        elif d == "gbt":
+            start_gold_backtest(chat)
         elif d == "tog":
             S["scan_on"] = not S["scan_on"]
             show(chat, mid, *main_menu())
@@ -1692,7 +1888,7 @@ def main():
                     S["last_candle"] = {}
                 lc, due = S["last_candle"], []
                 cfg_m = S["settings"]
-                all_tfs = [tf for tf in TF_MS if tf in cfg_m["tfs"] or (gold_on() and tf in cfg_m["gold_tfs"])]
+                all_tfs = [tf for tf in TF_MS if tf in cfg_m["tfs"] or (gold_on() and tf in S["gset"]["tfs"])]
                 for tf in all_tfs:
                     cur = int(now * 1000) // TF_MS[tf] * TF_MS[tf]
                     if cur > lc.get(tf, 0) and now * 1000 >= cur + 4000:
