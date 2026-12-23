@@ -17,18 +17,18 @@ STATE_FILE = "state.json"
 RUN_SECONDS = 5.7 * 3600
 TZ = timezone(timedelta(hours=5))  # Душанбе
 
-TF = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200,
+TF = {"3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200,
       "4h": 14400, "6h": 21600, "8h": 28800, "12h": 43200, "1d": 86400,
       "3d": 259200, "1w": 604800}
 BT_DAYS = [3, 14, 30, 60, 90, 180, 365, 730, 1000]
 BT_MAX_REQUESTS = 25000
-STABLE = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR", "BUSD", "AEUR", "XUSD",
+STABLE = {"WBTC", "WBETH", "BNSOL", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR", "BUSD", "AEUR", "XUSD",
           "USD1", "USDE", "EURI", "USDS", "PYUSD", "RLUSD", "BFUSD"}
 
 DEFAULT = {
-    "settings": {"on": True, "tfs": ["15m", "1h", "4h"], "coins": 200, "dir": "both",
-                 "rr": 2, "wick": 1.0, "close_above": False, "ema": False,
-                 "min_stop": 0.2, "fee": 0.1},
+    "settings": {"on": True, "ver": 2, "tfs": ["5m", "15m", "1h"], "coins": 200, "dir": "both",
+                 "rr": 2, "wick": 1.5, "quality": "normal", "ema": True,
+                 "min_stop": 0.3, "fee": 0.1},
     "offset": 0, "done": {}, "seen": [], "open": [], "closed": [],
     "reset": {"24h": 0, "7d": 0},
 }
@@ -39,7 +39,11 @@ def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             old = json.load(f)
-        st["settings"].update(old.pop("settings", {}))
+        cfg = old.pop("settings", {})
+        if cfg.get("ver") != 2:  # новые фильтры качества включаются один раз
+            cfg = {k: v for k, v in cfg.items() if k in ("on", "coins", "dir", "rr", "fee")}
+            old["done"] = {}
+        st["settings"].update(cfg)
         st.update(old)
     except FileNotFoundError:
         pass
@@ -116,24 +120,50 @@ def klines(sym, tf, limit=1000, start=None, end=None):
 
 
 def arrays(rows):
-    """столбцы: время открытия, o, h, l, c, время закрытия"""
+    """время, o, h, l, c, время закрытия, объём в USDT, число сделок"""
     if not rows:
-        return np.empty((6, 0))
-    return np.array([[float(r[i]) for i in (0, 1, 2, 3, 4, 6)] for r in rows]).T
+        return np.empty((8, 0))
+    return np.array([[float(r[i]) for i in (0, 1, 2, 3, 4, 6, 7, 8)] for r in rows]).T
 
 
-top_cache = [0, 0, []]
+def market_cap_ranking(pages):
+    """Тикеры по капитализации (CoinGecko), от крупных к мелким."""
+    out = []
+    for page in range(1, pages + 1):
+        for attempt in range(4):
+            r = requests.get("https://api.coingecko.com/api/v3/coins/markets",
+                             params={"vs_currency": "usd", "order": "market_cap_desc",
+                                     "per_page": 250, "page": page}, timeout=30)
+            if r.status_code != 429:
+                break
+            time.sleep(65)
+        r.raise_for_status()
+        out += [x["symbol"].upper() for x in r.json()]
+        time.sleep(3)
+    return out
+
+
+top_lock = threading.Lock()
 
 
 def top_symbols(n):
-    if time.time() - top_cache[0] > 3600 or top_cache[1] != n:
-        rows = api("/ticker/24hr", weight=80)
-        good = [r for r in rows
-                if r["symbol"].endswith("USDT") and r["symbol"][:-4] not in STABLE
-                and r["symbol"].isascii() and int(r["count"]) > 0]
-        good.sort(key=lambda r: float(r["quoteVolume"]), reverse=True)
-        top_cache[:] = [time.time(), n, [r["symbol"] for r in good[:n]]]
-    return top_cache[2]
+    """Топ-N монет по капитализации, которые торгуются на Binance к USDT."""
+    with top_lock:
+        cache = S.get("top") or {"time": 0, "list": []}
+        if time.time() - cache["time"] > 12 * 3600:
+            try:
+                info = api("/exchangeInfo", {"permissions": "SPOT"}, weight=20)
+                live = {x["baseAsset"]: x["symbol"] for x in info["symbols"]
+                        if x["quoteAsset"] == "USDT" and x["status"] == "TRADING"}
+                found = []
+                for base in market_cap_ranking(4):
+                    if base in live and base not in STABLE and live[base] not in found:
+                        found.append(live[base])
+                cache = {"time": time.time(), "list": found[:300]}
+                S["top"] = cache
+            except Exception as e:
+                print("top:", e)  # остаётся прошлый список
+        return cache["list"][:n]
 
 
 # ---------- стратегия ----------
@@ -147,38 +177,65 @@ def ema(x, period=200):
     return out
 
 
+# мин. тело к среднему, тело к свече, равенство тел, фитиль сверху, сделок, объём 3-й
+QUALITY = {"normal": (0.8, 0.5, 0.4, 0.3, 100, 1.0),
+           "strict": (1.2, 0.6, 0.5, 0.2, 300, 1.5)}
+
+
+def prev_mean(x, period, shift):
+    """Среднее period значений, заканчивающихся за shift свечей до текущей."""
+    cs = np.concatenate(([0.0], np.cumsum(x, dtype=float)))
+    out = np.full(len(x), np.nan)
+    first = period + shift - 1
+    if len(x) > first:
+        hi = np.arange(first, len(x)) - shift + 1
+        out[first:] = (cs[hi] - cs[hi - period]) / period
+    return out
+
+
 def signals(a, cfg):
     """Индексы третьей свечи для LONG и SHORT."""
-    t, o, h, l, c, _ = a
+    t, o, h, l, c, _, vol, trades = a
     n = len(t)
     res = []
-    if n < 3:
+    if n < 45:
         return res
-    trend = ema(c) if cfg["ema"] else None
+    k_body, k_full, k_equal, k_top, k_trades, k_vol = QUALITY[cfg["quality"]]
+    trend = ema(c, 50) if cfg["ema"] else None
     body = np.abs(c - o)
+    full = body >= k_full * (h - l)
+    b1, b2, b3 = body[:-2], body[1:-1], body[2:]
+    avg_body = prev_mean(body, 20, 3)[2:]
+    small = np.minimum(np.minimum(b1, b2), b3)
+    big = np.maximum(np.maximum(b1, b2), b3)
+    # живой рынок: в большинстве свечей много сделок и почти нет пустых
+    busy = prev_mean(trades >= k_trades, 40, 0)[2:] >= 0.5
+    flat = prev_mean((h == l) | (trades < 10), 40, 0)[2:] <= 0.05
+    volume_ok = vol[2:] >= k_vol * prev_mean(vol, 20, 3)[2:]
+    base = (small >= k_body * avg_body) & (small >= k_equal * big) & (small > 0)
+    base &= full[:-2] & full[1:-1] & busy & flat & volume_ok
     for side in ("LONG", "SHORT"):
         if cfg["dir"] not in ("both", side.lower()):
             continue
+        d = 1 if side == "LONG" else -1
+        col = (c - o) * d > 0
+        # лесенка: закрытия и края 2-й свечи идут по направлению
+        stairs = (((c[1:-1] - c[:-2]) * d > 0) & ((c[2:] - c[1:-1]) * d > 0))
         if side == "LONG":
-            col = c > o
+            stairs &= l[1:-1] > l[:-2]
             sweep = l[2:] < np.minimum(l[1:-1], l[:-2])
-            wick = np.minimum(o, c) - l
-            beyond = c[2:] > c[1:-1]
-            stop = l
+            wick, top, stop = np.minimum(o, c) - l, h - np.maximum(o, c), l
         else:
-            col = c < o
+            stairs &= h[1:-1] < h[:-2]
             sweep = h[2:] > np.maximum(h[1:-1], h[:-2])
-            wick = h - np.maximum(o, c)
-            beyond = c[2:] < c[1:-1]
-            stop = h
-        m = col[:-2] & col[1:-1] & col[2:] & sweep
-        m &= wick[2:] >= cfg["wick"] * body[2:]
-        if cfg["close_above"]:
-            m &= beyond
+            wick, top, stop = h - np.maximum(o, c), np.minimum(o, c) - l, h
+        m = base & col[:-2] & col[1:-1] & col[2:] & stairs & sweep
+        m &= (wick[2:] >= cfg["wick"] * b3) & (top[2:] <= k_top * b3)
         m &= np.abs(c[2:] - stop[2:]) / c[2:] * 100 >= max(cfg["min_stop"], 1e-9)
         if trend is not None:
-            m &= (c[2:] > trend[2:]) if side == "LONG" else (c[2:] < trend[2:])
-            m &= np.arange(2, n) >= 200
+            slope = np.zeros(n)
+            slope[10:] = trend[10:] - trend[:-10]
+            m &= ((c[2:] - trend[2:]) * d > 0) & (slope[2:] * d > 0)
         res += [(int(i) + 2, side) for i in np.nonzero(m)[0]]
     return sorted(res)
 
@@ -242,12 +299,14 @@ def dt(ms):
 
 
 def chart(sym, tf, a, i, side, entry, stop, tp):
-    lo, n = max(0, i - 40), i + 1
-    fig, ax = plt.subplots(figsize=(10, 6), dpi=110)
+    lo, n = max(0, i - 29), i + 1
+    fig, (ax, vx) = plt.subplots(2, 1, figsize=(10, 7), dpi=110, sharex=True,
+                                 gridspec_kw={"height_ratios": [4, 1], "hspace": 0.03})
     for x, k in enumerate(range(lo, n)):
-        _, o, h, l, c, _ = a[:, k]
+        o, h, l, c = a[1:5, k]
         color = "#26a69a" if c >= o else "#ef5350"
         ax.vlines(x, l, h, color=color, lw=1)
+        vx.bar(x, a[6, k], color=color, width=0.7)
         ax.bar(x, max(abs(c - o), (h - l) * 0.01), bottom=min(o, c), color=color, width=0.7)
     last = n - lo - 1
     ax.axvspan(last - 2.5, last + 0.5, color="gold", alpha=0.18)
@@ -259,10 +318,15 @@ def chart(sym, tf, a, i, side, entry, stop, tp):
                            (tp, "Тейк", "#2e7d32")):
         ax.hlines(y, last - 2, last + 8, color=color, ls="--", lw=1.3)
         ax.text(last + 8.3, y, f"{name} {fmt(y)}", color=color, va="center", fontsize=9)
-    ax.set_xlim(-1, last + 17)
+    bottom = min(a[3, lo:n].min(), stop, tp)
+    top = max(a[2, lo:n].max(), stop, tp)
+    ax.set_ylim(bottom - (top - bottom) * 0.08, top + (top - bottom) * 0.05)
+    ax.set_xlim(-1, last + 15)
+    vx.set_ylabel("Объём")
+    vx.set_yticks([])
     ax.set_title(f"{sym} · {tf} · {side}")
     ax.grid(alpha=0.2)
-    ax.set_xticks([])
+    vx.set_xticks([])
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight")
     plt.close(fig)
@@ -297,13 +361,14 @@ def view(name):
                (("long", "Только LONG"), ("short", "Только SHORT"), ("both", "Оба"))],
               [btn(mark(c["rr"] == v, f"1:{v}"), f"s:rr:{v}") for v in (1, 2, 3, 4, 5)],
               [btn(mark(c["wick"] == v, t), f"s:wick:{v}") for v, t in
-               ((0.0, "Тень любая"), (1.0, "≥1x"), (2.0, "≥2x"), (3.0, "≥3x"))],
+               ((1.0, "Тень ≥1x"), (1.5, "≥1.5x"), (2.0, "≥2x"), (3.0, "≥3x"))],
               [btn(mark(c["min_stop"] == v, t), f"s:min_stop:{v}") for v, t in
-               ((0.0, "Стоп любой"), (0.2, "≥0.2%"), (0.5, "≥0.5%"), (1.0, "≥1%"))],
-              [btn(mark(c["close_above"], "Закрытие за 2-й свечой"), "t:close_above")],
-              [btn(mark(c["ema"], "Фильтр тренда EMA200"), "t:ema")], BACK]
+               ((0.3, "Стоп ≥0.3%"), (0.5, "≥0.5%"), (1.0, "≥1%"))],
+              [btn(mark(c["quality"] == v, t), f"s:quality:{v}") for v, t in
+               (("normal", "Качество: обычное"), ("strict", "Строгое"))],
+              [btn(mark(c["ema"], "Фильтр тренда EMA50"), "t:ema")], BACK]
         return ("Настройки\nРяды: монеты / направление / тейк / длина тени к телу / "
-                "минимальный стоп / фильтры"), kb
+                "минимальный стоп / качество свечей / тренд"), kb
     if name == "bt":
         kb = rows([btn(f"{d} дн.", f"bt:{d}") for d in BT_DAYS], 3)
         return (f"Бэктест по текущим настройкам\nТФ: {', '.join(c['tfs'])}\n"
@@ -395,7 +460,7 @@ def on_update(u):
         name = "tf"
     elif kind == "s":
         key, val = arg.split(":")
-        c[key] = val if key == "dir" else float(val) if key in ("wick", "min_stop") else int(val)
+        c[key] = val if key in ("dir", "quality") else float(val) if key in ("wick", "min_stop") else int(val)
         name = "set"
     elif kind == "t":
         c[arg] = not c[arg]
@@ -426,7 +491,7 @@ def scan(tf):
 
     def one(sym):
         try:
-            a = arrays(klines(sym, tf, 1000 if cfg["ema"] else 60))
+            a = arrays(klines(sym, tf, 300))
             if a.shape[1]:
                 a = a[:, a[5] < time.time() * 1000]  # только закрытые свечи
             found = []
@@ -452,7 +517,7 @@ def scan(tf):
         text = (f"{'🟢' if side == 'LONG' else '🔴'} {side} {sym} · {tf}\n"
                 f"Вход: {fmt(entry)}\nСтоп: {fmt(stop)} ({risk:.2f}%)\n"
                 f"Тейк 1:{cfg['rr']}: {fmt(tp)}\n\n"
-                f"Почему: 3 {color} свечи, третья тенью сняла {edge} двух предыдущих.\n"
+                f"Почему: 3 плотные {color} свечи лесенкой, третья тенью сняла {edge} двух предыдущих.\n"
                 f"Свеча закрылась: {dt(a[5][i] + 1)}")
         png = chart(sym, tf, a, i, side, entry, stop, tp)
         if not tg("sendPhoto", files={"photo": ("chart.png", png)}, chat_id=CHAT, caption=text):
@@ -508,14 +573,14 @@ def history(sym, tf, start_ms):
             break
         cur = batch[-1][0] + 1
     if not parts:
-        return np.empty((6, 0))
+        return np.empty((8, 0))
     a = np.concatenate(parts, axis=1)
     return a[:, a[5] < time.time() * 1000]
 
 
 def backtest(days, cfg):
     syms = top_symbols(cfg["coins"])
-    need = sum(len(syms) * (days * 86400 // TF[tf] // 1000 + 1) for tf in cfg["tfs"])
+    need = sum(len(syms) * ((days * 86400 // TF[tf] + 200) // 1000 + 1) for tf in cfg["tfs"])
     if need > BT_MAX_REQUESTS:
         send(f"Слишком большой объём (~{need} запросов, предел {BT_MAX_REQUESTS}). "
              "Убери мелкие ТФ, уменьши число монет или период.")
@@ -529,7 +594,7 @@ def backtest(days, cfg):
     by_side = {s: [0, 0, 0.0] for s in ("LONG", "SHORT")}
     errors = 0
     for tf in cfg["tfs"]:
-        warm = 200 * TF[tf] * 1000 if cfg["ema"] else 2 * TF[tf] * 1000
+        warm = 200 * TF[tf] * 1000
 
         def one(sym):
             try:
