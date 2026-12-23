@@ -94,9 +94,9 @@ def api(path, params=None, weight=2):
     if not hasattr(http, "s"):
         http.s = requests.Session()
     for attempt in range(5):
-        with rate_lock:  # не больше ~4000 weight в минуту
+        with rate_lock:  # не больше ~5000 weight в минуту
             wait = max(0, next_slot - time.time())
-            next_slot = max(time.time(), next_slot) + weight * 0.015
+            next_slot = max(time.time(), next_slot) + weight * 0.012
         time.sleep(wait)
         try:
             api_calls[0] += 1
@@ -105,6 +105,9 @@ def api(path, params=None, weight=2):
                 time.sleep(int(r.headers.get("Retry-After", 60)))
                 continue
             r.raise_for_status()
+            if int(r.headers.get("x-mbx-used-weight-1m", 0)) > 5500:
+                with rate_lock:  # лимит почти выбран: ждём новую минуту
+                    next_slot = max(next_slot, (time.time() // 60 + 1) * 60)
             return r.json()
         except requests.RequestException:
             if attempt == 4:
@@ -386,8 +389,13 @@ def view(name):
                 "минимальный стоп / качество свечей / тренд"), kb
     if name == "bt":
         kb = rows([btn(f"{d} дн.", f"bt:{d}") for d in BT_DAYS], 3)
-        return (f"Бэктест по текущим настройкам\nТФ: {', '.join(c['tfs'])}\n"
-                f"Монет: {c['coins']}. Выбери период:"), kb + [BACK]
+        est = []
+        for d in (3, 30, 180, 1000):
+            n, mins = estimate(c, c["coins"], d)
+            est.append(f"{d} дн.: ~{mins} мин" if mins else f"{d} дн.: большой объём (архив), долго")
+        return (f"🧪 Бэктест по текущим настройкам\nТФ: {', '.join(c['tfs'])}\n"
+                f"Монет: {c['coins']}\n" + "\n".join(est) +
+                "\nПовторный запуск быстрее: история в памяти.\nВыбери период:"), kb + [BACK]
     text = (f"Скринер «3 свечи» — {'🟢 включён' if c['on'] else '🔴 выключен'}\n"
             f"ТФ: {', '.join(c['tfs'])}\nМонет: {c['coins']} · {c['dir']} · тейк 1:{c['rr']}")
     kb = [[btn("⏱ Таймфреймы", "m:tf"), btn("⚙️ Настройки", "m:set")],
@@ -609,50 +617,72 @@ def parse_zip(blob):
     return a
 
 
-def download(sym, tf, start_ms):
-    """Поток скачивания: что взять из кэша, архива и API."""
+BULK_FROM = 8000  # с такого числа запросов месяцы берём из архива
+req_pool = ThreadPoolExecutor(32)
+
+
+def warmup(tf, cfg):
+    return (200 if cfg["ema"] else 60) * TF[tf] * 1000
+
+
+def request_count(tf, since):
+    return int((time.time() * 1000 - since) // (TF[tf] * 1000 * 1000)) + 1
+
+
+def api_range(sym, tf, since, until):
+    """Куски по 1000 свечей запрашиваются одновременно, а не по очереди."""
+    step = TF[tf] * 1000 * 1000
+    def one(cur):
+        return klines(sym, tf, 1000, start=cur, end=min(cur + step, until) - 1)
+    rows_ = [r for part in req_pool.map(one, range(int(since), int(until), step)) for r in part]
+    return arrays(rows_)
+
+
+def months(since):
+    """Полные месяцы до текущего, начиная с месяца since."""
+    d = datetime.fromtimestamp(since / 1000, timezone.utc).date().replace(day=1)
+    today = datetime.now(timezone.utc).date()
+    while True:
+        nxt = (d.replace(day=28) + timedelta(days=4)).replace(day=1)
+        if nxt > today:
+            return
+        yield d, nxt
+        d = nxt
+
+
+def download(sym, tf, since, bulk):
+    """Возвращает (файлы архива, данные из кэша, данные из API, число файлов)."""
+    now = int(time.time() * 1000) + 1
     hit = bt_cache.get((sym, tf))
-    if hit and hit[0] <= start_ms:
+    if hit and hit[0] <= since:
         old = unpack(hit[1], hit[2], tf)
-        return [], old, api_tail(sym, tf, int(old[0][-1]) + 1), 0
-    blobs, last_end = [], start_ms
-    now = datetime.now(timezone.utc)
-    day = datetime.fromtimestamp(start_ms / 1000, timezone.utc).date().replace(day=1)
-    if TF[tf] < 86400:
-        while day < now.date() - timedelta(days=1):
-            nxt = (day.replace(day=28) + timedelta(days=4)).replace(day=1)
-            blob = None
-            if nxt <= now.date():
-                blob = archive_get(f"{ARCHIVE}/monthly/klines/{sym}/{tf}/{sym}-{tf}-{day:%Y-%m}.zip")
+        return [], old, api_range(sym, tf, int(old[0][-1]) + 1, now), 0
+    blobs, cur, extra = [], since, []
+    if bulk and TF[tf] < 86400:
+        found = list(months(since))
+        urls = [f"{ARCHIVE}/monthly/klines/{sym}/{tf}/{sym}-{tf}-{d:%Y-%m}.zip" for d, _ in found]
+        for (d, nxt), blob in zip(found, req_pool.map(archive_get, urls)):
             if blob:
                 blobs.append(blob)
-                last_end = ms(nxt)
-            elif (now.date() - nxt).days < 40:  # месяц ещё не выложен: берём по дням
-                d = day
-                while d < min(nxt, now.date() - timedelta(days=1)):
-                    part = archive_get(f"{ARCHIVE}/daily/klines/{sym}/{tf}/{sym}-{tf}-{d}.zip")
-                    if part:
-                        blobs.append(part)
-                        last_end = ms(d + timedelta(days=1))
-                    d += timedelta(days=1)
-            day = nxt
-    return blobs, None, api_tail(sym, tf, last_end), len(blobs)
+            elif (datetime.now(timezone.utc).date() - nxt).days < 10:  # ещё не выложен
+                extra.append(api_range(sym, tf, ms(d), ms(nxt)))
+            cur = ms(nxt)
+    tail = np.concatenate(extra + [api_range(sym, tf, cur, now)], axis=1)
+    return blobs, None, tail, len(blobs)
 
 
 def ms(d):
     return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
 
 
-def api_tail(sym, tf, cur):
-    parts = []
-    while True:
-        batch = klines(sym, tf, 1000, start=cur)
-        if batch:
-            parts.append(arrays(batch))
-        if len(batch) < 1000:
-            break
-        cur = batch[-1][0] + 1
-    return np.concatenate(parts, axis=1) if parts else np.empty((8, 0))
+def estimate(cfg, nsyms, days):
+    """Запросы и минуты (по лимиту Binance) без учёта кэша."""
+    n = nsyms * sum(request_count(tf, (time.time() - days * 86400) * 1000 - warmup(tf, cfg))
+                    for tf in cfg["tfs"])
+    minutes = n / 4500
+    if n > BULK_FROM:
+        return n, None
+    return n, max(1, round(minutes + 0.4))
 
 
 def pack(a):
@@ -782,6 +812,7 @@ def backtest(days, cfg):
         return
     start = int((time.time() - days * 86400) * 1000)
     jobs = [(s, tf) for tf in cfg["tfs"] for s in syms]
+    bulk = estimate(cfg, len(syms), days)[0] > BULK_FROM
     msg = send(f"⏳ Бэктест запущен ({days} дн., топ-{len(syms)}): 0%")
     trades, errors, files, done, shown = [], 0, 0, 0, time.time()
     cores = os.cpu_count() or 2
@@ -794,8 +825,8 @@ def backtest(days, cfg):
                 if not job:
                     break
                 sym, tf = job
-                since = start - 200 * TF[tf] * 1000  # запас для EMA и средних
-                loading[net.submit(download, sym, tf, since)] = (sym, tf, since)
+                since = start - warmup(tf, cfg)
+                loading[net.submit(download, sym, tf, since, bulk)] = (sym, tf, since)
             ready, _ = wait(list(loading) + list(working), return_when=FIRST_COMPLETED)
             for f in ready:
                 if f in loading:
