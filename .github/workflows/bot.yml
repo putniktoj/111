@@ -1,41 +1,26 @@
-name: Sweep BOS Fibo Bot
-
+name: screener
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "17 */6 * * *"   # страховка, если цепочка перезапуска оборвётся
-
-concurrency:
-  group: sweep-bos-fibo-bot
-  cancel-in-progress: false
-
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
 permissions:
   contents: write
-  actions: write
-
+concurrency:
+  group: screener
+  cancel-in-progress: false
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: pip
+          python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: |
-          git config user.name "bot"
-          git config user.email "bot@users.noreply.github.com"
-      - name: Run bot
+      - run: python -u bot.py
         env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
-          RUN_MINUTES: "340"
-        run: python bot.py
-      - name: Restart itself
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run bot.yml --ref ${{ github.ref_name }}
