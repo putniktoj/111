@@ -26,9 +26,9 @@ STABLE = {"WBTC", "WBETH", "BNSOL", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR
           "USD1", "USDE", "EURI", "USDS", "PYUSD", "RLUSD", "BFUSD"}
 
 DEFAULT = {
-    "settings": {"on": True, "ver": 2, "tfs": ["5m", "15m", "1h"], "coins": 200, "dir": "both",
-                 "rr": 2, "wick": 1.5, "quality": "normal", "ema": True,
-                 "min_stop": 0.3, "fee": 0.1},
+    "settings": {"on": True, "ver": 3, "tfs": ["5m", "15m", "1h"], "coins": 200, "dir": "both",
+                 "rr": 2, "wick": 1.0, "quality": "normal", "ema": False,
+                 "min_stop": 0.2, "fee": 0.1},
     "offset": 0, "done": {}, "seen": [], "open": [], "closed": [],
     "reset": {"24h": 0, "7d": 0},
 }
@@ -40,7 +40,7 @@ def load_state():
         with open(STATE_FILE, encoding="utf-8") as f:
             old = json.load(f)
         cfg = old.pop("settings", {})
-        if cfg.get("ver") != 2:  # новые фильтры качества включаются один раз
+        if cfg.get("ver") != 3:  # новые фильтры качества включаются один раз
             cfg = {k: v for k, v in cfg.items() if k in ("on", "coins", "dir", "rr", "fee")}
             old["done"] = {}
         st["settings"].update(cfg)
@@ -187,8 +187,10 @@ def ema(x, period=200):
 
 
 # мин. тело к среднему, тело к свече, равенство тел, фитиль сверху, сделок, объём 3-й
-QUALITY = {"normal": (0.8, 0.5, 0.4, 0.3, 100, 1.0),
-           "strict": (1.2, 0.6, 0.5, 0.2, 300, 1.5)}
+STAGES = ["3 свечи + свип", "лесенка", "длинная тень", "качество свечей", "мин. стоп", "тренд"]
+QUALITY = {"off": (0.0, 0.0, 0.0, 9.0, 0, 0.0),
+           "normal": (0.5, 0.4, 0.25, 0.5, 30, 0.0),
+           "strict": (0.8, 0.5, 0.4, 0.3, 100, 1.0)}
 
 
 def prev_mean(x, period, shift):
@@ -202,7 +204,7 @@ def prev_mean(x, period, shift):
     return out
 
 
-def signals(a, cfg):
+def signals(a, cfg, funnel=None, since=0):
     """Индексы третьей свечи для LONG и SHORT."""
     t, o, h, l, c, _, vol, trades = a
     n = len(t)
@@ -242,13 +244,19 @@ def signals(a, cfg):
             stairs &= h[1:-1] < h[:-2]
             sweep = h[2:] > np.maximum(h[1:-1], h[:-2])
             wick, top, stop = h - np.maximum(o, c), np.minimum(o, c) - l, h
-        m = base & col[:-2] & col[1:-1] & col[2:] & stairs & sweep
-        m &= (wick[2:] >= cfg["wick"] * b3) & (top[2:] <= k_top * b3)
-        m &= np.abs(c[2:] - stop[2:]) / c[2:] * 100 >= max(cfg["min_stop"], 1e-9)
+        trend_ok = True
         if trend is not None:
             slope = np.zeros(n)
             slope[10:] = trend[10:] - trend[:-10]
-            m &= ((c[2:] - trend[2:]) * d > 0) & (slope[2:] * d > 0)
+            trend_ok = ((c[2:] - trend[2:]) * d > 0) & (slope[2:] * d > 0)
+        steps = (col[:-2] & col[1:-1] & col[2:] & sweep, stairs, wick[2:] >= cfg["wick"] * b3,
+                 base & (top[2:] <= k_top * b3),
+                 np.abs(c[2:] - stop[2:]) / c[2:] * 100 >= max(cfg["min_stop"], 1e-9), trend_ok)
+        m = t[2:] >= since
+        for k, cond in enumerate(steps):
+            m = m & cond  # сколько кандидатов осталось после каждого шага
+            if funnel is not None:
+                funnel[k] += int(m.sum())
         res += [(int(i) + 2, side) for i in np.nonzero(m)[0]]
     return sorted(res)
 
@@ -381,9 +389,9 @@ def view(name):
               [btn(mark(c["wick"] == v, t), f"s:wick:{v}") for v, t in
                ((1.0, "Тень ≥1x"), (1.5, "≥1.5x"), (2.0, "≥2x"), (3.0, "≥3x"))],
               [btn(mark(c["min_stop"] == v, t), f"s:min_stop:{v}") for v, t in
-               ((0.3, "Стоп ≥0.3%"), (0.5, "≥0.5%"), (1.0, "≥1%"))],
+               ((0.2, "Стоп ≥0.2%"), (0.5, "≥0.5%"), (1.0, "≥1%"))],
               [btn(mark(c["quality"] == v, t), f"s:quality:{v}") for v, t in
-               (("normal", "Качество: обычное"), ("strict", "Строгое"))],
+               (("off", "Фильтр: выкл"), ("normal", "Обычный"), ("strict", "Строгий"))],
               [btn(mark(c["ema"], "Фильтр тренда EMA50"), "t:ema")], BACK]
         return ("Настройки\nРяды: монеты / направление / тейк / длина тени к телу / "
                 "минимальный стоп / качество свечей / тренд"), kb
@@ -705,11 +713,12 @@ def compute(job):
         _, first = np.unique(a[0], return_index=True)
         a = a[:, first]
     if not a.shape[1]:
-        return sym, tf, None, []
+        return sym, tf, None, [], [0] * len(STAGES), 0
     t, v = pack(a)
     a = unpack(t, v, tf)
-    sig = [s for s in signals(a, cfg) if a[0][s[0]] >= start]
-    out = []
+    funnel = [0] * len(STAGES)
+    sig = signals(a, cfg, funnel, start)
+    out, unclosed = [], 0
     for rr in range(1, 6):
         free = {"LONG": -1, "SHORT": -1}
         for i, side in sig:
@@ -719,12 +728,13 @@ def compute(job):
             j, res = first_hit(a, i + 1, side, stop, tp)
             if res is None:
                 free[side] = a.shape[1]
+                unclosed += rr == cfg["rr"]
                 continue
             free[side] = j
             risk = abs(entry - stop) / entry * 100
             r = (rr if res == "tp" else -1) - cfg["fee"] / risk
             out.append((rr, side, res == "tp", r, r * risk, float(a[5][j])))
-    return sym, tf, (t, v), out
+    return sym, tf, (t, v), out, funnel, unclosed
 
 
 def cache_put(key, since, t, v):
@@ -746,12 +756,11 @@ def equity_png(r, days):
     eq = np.concatenate(([0], np.cumsum(r)))
     x = np.arange(len(eq))
     with plot_lock:
-        fig, ax = plt.subplots(figsize=(10, 4.5), dpi=120)
-        ax.plot(x, eq, color="#388e6c", lw=1.3)
-        ax.fill_between(x, eq, 0, where=eq >= 0, color="#2e7d32", alpha=0.18, interpolate=True)
-        ax.fill_between(x, eq, 0, where=eq < 0, color="#e53935", alpha=0.18, interpolate=True)
-        ax.axhline(0, color="gray", lw=0.8)
-        ax.set_title(f"Бэктест: кривая капитала в R ({days} дн.)")
+        fig, ax = plt.subplots(figsize=(10, 4.5), dpi=130)
+        ax.plot(x, eq, color="#4c9a74", lw=1.3)
+        ax.fill_between(x, eq, 0, color="#c97b7b", alpha=0.22)
+        ax.axhline(0, color="#bbbbbb", lw=1.2)
+        ax.set_title(f"Бэктест: кривая капитала в R ({days} дн.)", loc="left")
         ax.set_xlabel("сделки")
         ax.set_ylabel("R")
         ax.spines[["top", "right"]].set_visible(False)
@@ -761,47 +770,50 @@ def equity_png(r, days):
     return buf.getvalue()
 
 
-def report(days, cfg, nsyms, trades, took, calls, files, errors):
-    head = [f"🧪 Бэктест «3 свечи»",
-            f"{days} дн. · топ-{nsyms} монет · TF {', '.join(cfg['tfs'])} · RR 1:{cfg['rr']} · "
-            f"качество: {'строгое' if cfg['quality'] == 'strict' else 'обычное'} · "
-            f"EMA50: {'вкл' if cfg['ema'] else 'выкл'} · комиссия {cfg['fee']:.2f}% круг", ""]
+def report(days, cfg, nsyms, trades, took, calls, files, errors, waiting):
     main_ = sorted((x for x in trades if x["rr"] == cfg["rr"]), key=lambda x: x["time"])
-    foot = ["", f"⏱ Занял {took / 60:.1f} мин · запросов к Binance: {calls} · "
-            f"архивных файлов: {files} · ядер: {os.cpu_count()}"]
-    if errors:
-        foot.append(f"⚠️ Не загрузилось наборов: {errors}")
-    foot += ["", "Исторический результат не гарантирует будущий. SL проверяется раньше TP "
-             "внутри свечи (консервативно)."]
-    if not main_:
-        return "\n".join(head + ["Сделок нет."] + foot), None
-    r = np.array([x["r"] for x in main_])
+    r = np.array([x["r"] for x in main_], dtype=float)
     n, wr, total = group(main_)
     wins = sum(x["win"] for x in main_)
     loss = -r[r < 0].sum()
     eq = np.concatenate(([0], np.cumsum(r)))
     dd = float((np.maximum.accumulate(eq) - eq).max())
-    body = [f"Сделок: {n} · ✅ {wins} · ❌ {n - wins}",
-            f"Winrate: {wr:.1f}% · Profit factor: {(r[r > 0].sum() / loss if loss else 0):.2f}",
-            f"Итого: {total:+.1f}R ({sum(x['pct'] for x in main_):+.1f}%) · ср. {total / n:+.2f}R/сделка",
-            f"Макс. просадка: {dd:.1f}R · лучшая {r.max():+.1f}R · худшая {r.min():+.1f}R"]
+    quality = dict(off="выкл", normal="обычный", strict="строгий")[cfg["quality"]]
+    lines = ["🧪 <b>Бэктест «3 свечи»</b>",
+             f"{days} дн. · топ-{nsyms} монет · TF {', '.join(cfg['tfs'])} · RR 1:{cfg['rr']} · "
+             f"фильтр качества: {quality} · " + ("тренд EMA50 · " if cfg["ema"] else "") +
+             f"комиссия {cfg['fee']:.2f}% круг", "",
+             f"Сделок: <b>{n}</b> · ✅ {wins} · ❌ {n - wins} · ⚖️ 0",
+             f"Winrate: <b>{wr:.1f}%</b> · Profit factor: "
+             f"<b>{(r[r > 0].sum() / loss if loss else 0):.2f}</b>",
+             f"Итого: <b>{total:+.1f}R</b> ({sum(x['pct'] for x in main_):+.1f}%) · "
+             f"ср. {total / max(n, 1):+.2f}R/сделка",
+             f"Макс. просадка: {dd:.1f}R · лучшая {max(r, default=0):+.1f}R · "
+             f"худшая {min(r, default=0):+.1f}R"]
+    sides = []
     for side in ("LONG", "SHORT"):
         k, w, s = group([x for x in main_ if x["side"] == side])
-        body.append(f"{side}: {k} (WR {w:.0f}%, {s:+.1f}R)")
+        sides.append(f"{side}: {k} (WR {w:.0f}%, {s:+.1f}R)")
+    lines.append(" · ".join(sides))
     for tf in cfg["tfs"]:
         k, w, s = group([x for x in main_ if x["tf"] == tf])
-        body.append(f"• {tf}: {k} сд., WR {w:.0f}%, {s:+.1f}R")
+        lines.append(f"• {tf}: {k} сд., WR {w:.0f}%, {s:+.1f}R")
     coins = {}
     for x in main_:
         coins[x["sym"][:-4]] = coins.get(x["sym"][:-4], 0) + x["r"]
-    rank = sorted(coins.items(), key=lambda kv: kv[1], reverse=True)
-    body.append("🏆 " + ", ".join(f"{k} {v:+.1f}R" for k, v in rank[:3]))
-    body.append("📉 " + ", ".join(f"{k} {v:+.1f}R" for k, v in rank[-3:]))
-    body += ["", "Сравнение тейков:"]
-    for rr in range(1, 6):
-        k, w, s = group([x for x in trades if x["rr"] == rr])
-        body.append(f"1:{rr} — {k} сд., WR {w:.0f}%, {s:+.1f}R")
-    return "\n".join(head + body + foot), equity_png(r, days)
+    if coins:
+        rank = sorted(coins.items(), key=lambda kv: kv[1], reverse=True)
+        lines.append("🏆 " + ", ".join(f"{k} {v:+.1f}R" for k, v in rank[:3]))
+        lines.append("📉 " + ", ".join(f"{k} {v:+.1f}R" for k, v in rank[-3:]))
+    lines.append(f"⏱ Занял {took / 60:.1f} мин · запросов к Binance: {calls} "
+                 f"({calls / max(took, 1):.1f}/с) · ядер: {os.cpu_count()}")
+    if waiting:
+        lines.append(f"Ещё открыты (не в статистике): {waiting}")
+    if errors:
+        lines.append(f"⚠️ Не загрузилось наборов: {errors}")
+    lines += ["", "<i>Исторический результат не гарантирует будущий. SL проверяется раньше TP "
+              "внутри свечи (консервативно).</i>"]
+    return "\n".join(lines), equity_png(r, days)
 
 
 def backtest(days, cfg):
@@ -815,6 +827,7 @@ def backtest(days, cfg):
     bulk = estimate(cfg, len(syms), days)[0] > BULK_FROM
     msg = send(f"⏳ Бэктест запущен ({days} дн., топ-{len(syms)}): 0%")
     trades, errors, files, done, shown = [], 0, 0, 0, time.time()
+    funnel, waiting = [0] * len(STAGES), 0
     cores = os.cpu_count() or 2
     queue, loading, working = iter(jobs), {}, {}
     ctx = multiprocessing.get_context("spawn")
@@ -844,7 +857,9 @@ def backtest(days, cfg):
                     since = working.pop(f)
                     done += 1
                     try:
-                        sym, tf, data, out = f.result()
+                        sym, tf, data, out, counts, unclosed = f.result()
+                        funnel = [x + y for x, y in zip(funnel, counts)]
+                        waiting += unclosed
                         if data:
                             cache_put((sym, tf), since, *data)
                         trades += [dict(zip(("rr", "side", "win", "r", "pct", "time"), x),
@@ -859,11 +874,12 @@ def backtest(days, cfg):
                    text=f"⏳ Бэктест: {done * 100 // len(jobs)}% ({done}/{len(jobs)}) · "
                         f"осталось примерно {left:.0f} мин")
     text, png = report(days, cfg, len(syms), trades, time.time() - began,
-                       api_calls[0] - calls0, files, errors)
-    send(text, [BACK])
-    if png:
-        tg("sendPhoto", files={"photo": ("equity.png", png)}, chat_id=CHAT,
-           caption="Кривая капитала (R)")
+                       api_calls[0] - calls0, files, errors, waiting)
+    tg("sendMessage", chat_id=CHAT, text=text, parse_mode="HTML",
+       reply_markup={"inline_keyboard": [BACK]})
+    if not tg("sendPhoto", files={"photo": ("equity.png", png)}, chat_id=CHAT,
+              caption="Кривая капитала (R)"):
+        send("⚠️ Не удалось отправить картинку с кривой, запусти бэктест ещё раз.")
 
 
 def start_backtest(days):
