@@ -1,7 +1,8 @@
 """Скринер «3 свечи»: две свечи одного цвета + третья того же цвета
 снимает тенью обе предыдущие. Binance (публичные данные) + Telegram."""
-import io, json, os, subprocess, threading, time, traceback
-from concurrent.futures import ThreadPoolExecutor
+import io, json, multiprocessing, os, subprocess, threading, time, traceback, zipfile
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor,
+                                wait)
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -21,7 +22,6 @@ TF = {"3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200,
       "4h": 14400, "6h": 21600, "8h": 28800, "12h": 43200, "1d": 86400,
       "3d": 259200, "1w": 604800}
 BT_DAYS = [3, 14, 30, 60, 90, 180, 365, 730, 1000]
-BT_MAX_REQUESTS = 25000
 STABLE = {"WBTC", "WBETH", "BNSOL", "USDC", "FDUSD", "TUSD", "USDP", "DAI", "EUR", "BUSD", "AEUR", "XUSD",
           "USD1", "USDE", "EURI", "USDS", "PYUSD", "RLUSD", "BFUSD"}
 
@@ -85,6 +85,8 @@ def git_push():
 http = threading.local()
 rate_lock = threading.Lock()
 next_slot = 0.0
+api_calls = [0]
+plot_lock = threading.Lock()
 
 
 def api(path, params=None, weight=2):
@@ -97,6 +99,7 @@ def api(path, params=None, weight=2):
             next_slot = max(time.time(), next_slot) + weight * 0.015
         time.sleep(wait)
         try:
+            api_calls[0] += 1
             r = http.s.get(API + path, params=params, timeout=20)
             if r.status_code in (418, 429):
                 time.sleep(int(r.headers.get("Retry-After", 60)))
@@ -168,12 +171,15 @@ def top_symbols(n):
 
 # ---------- стратегия ----------
 def ema(x, period=200):
-    out = np.empty_like(x)
     k = 2 / (period + 1)
+    pw = (1 - k) ** np.arange(1, 501)
+    out = np.empty_like(x)
     v = x[0]
-    for i, p in enumerate(x):
-        v += k * (p - v)
-        out[i] = v
+    for i in range(0, len(x), 500):
+        part = x[i:i + 500]
+        p = pw[:len(part)]
+        out[i:i + len(part)] = p * (v + k * np.cumsum(part / p))
+        v = out[i + len(part) - 1]
     return out
 
 
@@ -199,6 +205,10 @@ def signals(a, cfg):
     n = len(t)
     res = []
     if n < 45:
+        return res
+    swept = ((l[2:] < np.minimum(l[1:-1], l[:-2])) & (c[2:] > o[2:])) | \
+            ((h[2:] > np.maximum(h[1:-1], h[:-2])) & (c[2:] < o[2:]))
+    if not swept.any():
         return res
     k_body, k_full, k_equal, k_top, k_trades, k_vol = QUALITY[cfg["quality"]]
     trend = ema(c, 50) if cfg["ema"] else None
@@ -298,7 +308,12 @@ def dt(ms):
     return datetime.fromtimestamp(ms / 1000, TZ).strftime("%d.%m %H:%M")
 
 
-def chart(sym, tf, a, i, side, entry, stop, tp):
+def chart(*args):
+    with plot_lock:
+        return draw_chart(*args)
+
+
+def draw_chart(sym, tf, a, i, side, entry, stop, tp):
     lo, n = max(0, i - 29), i + 1
     fig, (ax, vx) = plt.subplots(2, 1, figsize=(10, 7), dpi=110, sharex=True,
                                  gridspec_kw={"height_ratios": [4, 1], "hspace": 0.03})
@@ -356,7 +371,7 @@ def view(name):
         kb.append([btn("Все", "tf:all"), btn("Только 1h", "tf:one")])
         return "Таймфреймы (можно несколько):", kb + [BACK]
     if name == "set":
-        kb = [[btn(mark(c["coins"] == v, str(v)), f"s:coins:{v}") for v in (50, 100, 200, 300)],
+        kb = [[btn(mark(c["coins"] == v, str(v)), f"s:coins:{v}") for v in (50, 100, 150, 200, 300)],
               [btn(mark(c["dir"] == v, t), f"s:dir:{v}") for v, t in
                (("long", "Только LONG"), ("short", "Только SHORT"), ("both", "Оба"))],
               [btn(mark(c["rr"] == v, f"1:{v}"), f"s:rr:{v}") for v in (1, 2, 3, 4, 5)],
@@ -560,11 +575,76 @@ def check_trades():
 
 
 # ---------- бэктест ----------
+ARCHIVE = "https://data.binance.vision/data/spot"
+CACHE_LIMIT = 6 * 1024 ** 3
 bt_thread = None
+bt_cache = {}  # (монета, тф) -> (с какого времени, времена, значения); живёт до перезапуска
 
 
-def history(sym, tf, start_ms):
-    parts, cur = [], start_ms
+def archive_get(url):
+    """zip из архива Binance; None, если такого файла нет."""
+    if not hasattr(http, "s"):
+        http.s = requests.Session()
+    for attempt in range(3):
+        try:
+            r = http.s.get(url, timeout=60)
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            return r.content
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(2)
+
+
+def parse_zip(blob):
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        data = z.read(z.namelist()[0])
+    if data[:1].isalpha():  # строка заголовка
+        data = data.split(b"\n", 1)[1]
+    a = np.loadtxt(io.BytesIO(data), delimiter=",", usecols=(0, 1, 2, 3, 4, 6, 7, 8), ndmin=2).T
+    for row in (0, 5):  # с 2025 года время в архиве в микросекундах
+        a[row] = np.where(a[row] > 1e14, a[row] // 1000, a[row])
+    return a
+
+
+def download(sym, tf, start_ms):
+    """Поток скачивания: что взять из кэша, архива и API."""
+    hit = bt_cache.get((sym, tf))
+    if hit and hit[0] <= start_ms:
+        old = unpack(hit[1], hit[2], tf)
+        return [], old, api_tail(sym, tf, int(old[0][-1]) + 1), 0
+    blobs, last_end = [], start_ms
+    now = datetime.now(timezone.utc)
+    day = datetime.fromtimestamp(start_ms / 1000, timezone.utc).date().replace(day=1)
+    if TF[tf] < 86400:
+        while day < now.date() - timedelta(days=1):
+            nxt = (day.replace(day=28) + timedelta(days=4)).replace(day=1)
+            blob = None
+            if nxt <= now.date():
+                blob = archive_get(f"{ARCHIVE}/monthly/klines/{sym}/{tf}/{sym}-{tf}-{day:%Y-%m}.zip")
+            if blob:
+                blobs.append(blob)
+                last_end = ms(nxt)
+            elif (now.date() - nxt).days < 40:  # месяц ещё не выложен: берём по дням
+                d = day
+                while d < min(nxt, now.date() - timedelta(days=1)):
+                    part = archive_get(f"{ARCHIVE}/daily/klines/{sym}/{tf}/{sym}-{tf}-{d}.zip")
+                    if part:
+                        blobs.append(part)
+                        last_end = ms(d + timedelta(days=1))
+                    d += timedelta(days=1)
+            day = nxt
+    return blobs, None, api_tail(sym, tf, last_end), len(blobs)
+
+
+def ms(d):
+    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def api_tail(sym, tf, cur):
+    parts = []
     while True:
         batch = klines(sym, tf, 1000, start=cur)
         if batch:
@@ -572,83 +652,187 @@ def history(sym, tf, start_ms):
         if len(batch) < 1000:
             break
         cur = batch[-1][0] + 1
-    if not parts:
-        return np.empty((8, 0))
+    return np.concatenate(parts, axis=1) if parts else np.empty((8, 0))
+
+
+def pack(a):
+    return a[0].astype(np.int64), a[[1, 2, 3, 4, 6, 7]].astype(np.float32)
+
+
+def unpack(t, v, tf):
+    v = v.astype(float)
+    t = t.astype(float)
+    return np.array([t, v[0], v[1], v[2], v[3], t + TF[tf] * 1000 - 1, v[4], v[5]])
+
+
+def compute(job):
+    """Отдельный процесс (ядро): разбор файлов, поиск сетапов и расчёт сделок."""
+    sym, tf, blobs, old, tail, start, cfg = job
+    parts = [parse_zip(b) for b in blobs] + ([old] if old is not None else []) + [tail]
     a = np.concatenate(parts, axis=1)
-    return a[:, a[5] < time.time() * 1000]
+    if a.shape[1]:
+        a = a[:, a[5] < time.time() * 1000]
+        _, first = np.unique(a[0], return_index=True)
+        a = a[:, first]
+    if not a.shape[1]:
+        return sym, tf, None, []
+    t, v = pack(a)
+    a = unpack(t, v, tf)
+    sig = [s for s in signals(a, cfg) if a[0][s[0]] >= start]
+    out = []
+    for rr in range(1, 6):
+        free = {"LONG": -1, "SHORT": -1}
+        for i, side in sig:
+            if i < free[side]:
+                continue  # сделка по этой стороне ещё открыта
+            entry, stop, tp = levels(a, i, side, rr)
+            j, res = first_hit(a, i + 1, side, stop, tp)
+            if res is None:
+                free[side] = a.shape[1]
+                continue
+            free[side] = j
+            risk = abs(entry - stop) / entry * 100
+            r = (rr if res == "tp" else -1) - cfg["fee"] / risk
+            out.append((rr, side, res == "tp", r, r * risk, float(a[5][j])))
+    return sym, tf, (t, v), out
+
+
+def cache_put(key, since, t, v):
+    bt_cache.pop(key, None)
+    bt_cache[key] = (since, t, v)
+    total = sum(x[1].nbytes + x[2].nbytes for x in bt_cache.values())
+    while total > CACHE_LIMIT:
+        x = bt_cache.pop(next(iter(bt_cache)))
+        total -= x[1].nbytes + x[2].nbytes
+
+
+def group(trades):
+    n = len(trades)
+    wins = sum(x["win"] for x in trades)
+    return n, (wins / n * 100 if n else 0), sum(x["r"] for x in trades)
+
+
+def equity_png(r, days):
+    eq = np.concatenate(([0], np.cumsum(r)))
+    x = np.arange(len(eq))
+    with plot_lock:
+        fig, ax = plt.subplots(figsize=(10, 4.5), dpi=120)
+        ax.plot(x, eq, color="#388e6c", lw=1.3)
+        ax.fill_between(x, eq, 0, where=eq >= 0, color="#2e7d32", alpha=0.18, interpolate=True)
+        ax.fill_between(x, eq, 0, where=eq < 0, color="#e53935", alpha=0.18, interpolate=True)
+        ax.axhline(0, color="gray", lw=0.8)
+        ax.set_title(f"Бэктест: кривая капитала в R ({days} дн.)")
+        ax.set_xlabel("сделки")
+        ax.set_ylabel("R")
+        ax.spines[["top", "right"]].set_visible(False)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", bbox_inches="tight")
+        plt.close(fig)
+    return buf.getvalue()
+
+
+def report(days, cfg, nsyms, trades, took, calls, files, errors):
+    head = [f"🧪 Бэктест «3 свечи»",
+            f"{days} дн. · топ-{nsyms} монет · TF {', '.join(cfg['tfs'])} · RR 1:{cfg['rr']} · "
+            f"качество: {'строгое' if cfg['quality'] == 'strict' else 'обычное'} · "
+            f"EMA50: {'вкл' if cfg['ema'] else 'выкл'} · комиссия {cfg['fee']:.2f}% круг", ""]
+    main_ = sorted((x for x in trades if x["rr"] == cfg["rr"]), key=lambda x: x["time"])
+    foot = ["", f"⏱ Занял {took / 60:.1f} мин · запросов к Binance: {calls} · "
+            f"архивных файлов: {files} · ядер: {os.cpu_count()}"]
+    if errors:
+        foot.append(f"⚠️ Не загрузилось наборов: {errors}")
+    foot += ["", "Исторический результат не гарантирует будущий. SL проверяется раньше TP "
+             "внутри свечи (консервативно)."]
+    if not main_:
+        return "\n".join(head + ["Сделок нет."] + foot), None
+    r = np.array([x["r"] for x in main_])
+    n, wr, total = group(main_)
+    wins = sum(x["win"] for x in main_)
+    loss = -r[r < 0].sum()
+    eq = np.concatenate(([0], np.cumsum(r)))
+    dd = float((np.maximum.accumulate(eq) - eq).max())
+    body = [f"Сделок: {n} · ✅ {wins} · ❌ {n - wins}",
+            f"Winrate: {wr:.1f}% · Profit factor: {(r[r > 0].sum() / loss if loss else 0):.2f}",
+            f"Итого: {total:+.1f}R ({sum(x['pct'] for x in main_):+.1f}%) · ср. {total / n:+.2f}R/сделка",
+            f"Макс. просадка: {dd:.1f}R · лучшая {r.max():+.1f}R · худшая {r.min():+.1f}R"]
+    for side in ("LONG", "SHORT"):
+        k, w, s = group([x for x in main_ if x["side"] == side])
+        body.append(f"{side}: {k} (WR {w:.0f}%, {s:+.1f}R)")
+    for tf in cfg["tfs"]:
+        k, w, s = group([x for x in main_ if x["tf"] == tf])
+        body.append(f"• {tf}: {k} сд., WR {w:.0f}%, {s:+.1f}R")
+    coins = {}
+    for x in main_:
+        coins[x["sym"][:-4]] = coins.get(x["sym"][:-4], 0) + x["r"]
+    rank = sorted(coins.items(), key=lambda kv: kv[1], reverse=True)
+    body.append("🏆 " + ", ".join(f"{k} {v:+.1f}R" for k, v in rank[:3]))
+    body.append("📉 " + ", ".join(f"{k} {v:+.1f}R" for k, v in rank[-3:]))
+    body += ["", "Сравнение тейков:"]
+    for rr in range(1, 6):
+        k, w, s = group([x for x in trades if x["rr"] == rr])
+        body.append(f"1:{rr} — {k} сд., WR {w:.0f}%, {s:+.1f}R")
+    return "\n".join(head + body + foot), equity_png(r, days)
 
 
 def backtest(days, cfg):
+    began, calls0 = time.time(), api_calls[0]
     syms = top_symbols(cfg["coins"])
-    need = sum(len(syms) * ((days * 86400 // TF[tf] + 200) // 1000 + 1) for tf in cfg["tfs"])
-    if need > BT_MAX_REQUESTS:
-        send(f"Слишком большой объём (~{need} запросов, предел {BT_MAX_REQUESTS}). "
-             "Убери мелкие ТФ, уменьши число монет или период.")
+    if not syms:
+        send("Не удалось получить список монет, повтори через минуту.", [BACK])
         return
-    send(f"🧪 Бэктест {days} дн. запущен: {len(syms)} монет, ТФ {', '.join(cfg['tfs'])}. "
-         f"Примерно {max(1, round(need * 0.03 / 60))}+ мин.")
     start = int((time.time() - days * 86400) * 1000)
-    # по каждому RR: [сделки, победы, сумма R с комиссией]
-    total = {rr: [0, 0, 0.0] for rr in range(1, 6)}
-    by_tf = {tf: [0, 0, 0.0] for tf in cfg["tfs"]}
-    by_side = {s: [0, 0, 0.0] for s in ("LONG", "SHORT")}
-    errors = 0
-    for tf in cfg["tfs"]:
-        warm = 200 * TF[tf] * 1000
-
-        def one(sym):
-            try:
-                a = history(sym, tf, start - warm)
-                sig = [s for s in signals(a, cfg) if a[0][s[0]] >= start]
-                out = []
-                for rr in total:
-                    free = {"LONG": -1, "SHORT": -1}
-                    for i, side in sig:
-                        if i < free[side]:
-                            continue  # по этой стороне сделка ещё открыта
-                        entry, stop, tp = levels(a, i, side, rr)
-                        j, res = first_hit(a, i + 1, side, stop, tp)
-                        if res is None:
-                            free[side] = a.shape[1]
-                            continue
-                        free[side] = j
-                        fee = cfg["fee"] / (abs(entry - stop) / entry * 100)
-                        out.append((rr, side, res == "tp", (rr if res == "tp" else -1) - fee))
-                return out
-            except Exception as e:
-                print("bt", sym, tf, e)
-                return None
-
-        with ThreadPoolExecutor(4) as ex:
-            for out in ex.map(one, syms):
-                if out is None:
-                    errors += 1
-                    continue
-                for rr, side, win, r in out:
-                    groups = [total[rr]]
-                    if rr == cfg["rr"]:
-                        groups += [by_tf[tf], by_side[side]]
-                    for g in groups:
-                        g[0] += 1
-                        g[1] += win
-                        g[2] += r
-        send(f"… {tf} готов")
-
-    def line(name, g):
-        if not g[0]:
-            return f"{name}: сделок нет"
-        return (f"{name}: {g[0]} сд. · винрейт {g[1] / g[0] * 100:.1f}% · "
-                f"{g[2]:+.1f}R · {g[2] / g[0]:+.3f}R/сд.")
-
-    lines = [f"🧪 Бэктест {days} дн. · монет {len(syms)}", "", "Сравнение тейков:"]
-    lines += [line(f"1:{rr}", g) for rr, g in total.items()]
-    lines += ["", f"Для 1:{cfg['rr']} по ТФ:"] + [line(k, g) for k, g in by_tf.items()]
-    lines += ["", "По направлению:"] + [line(k, g) for k, g in by_side.items()]
-    lines += ["", f"Комиссия {cfg['fee']}% за сделку учтена, проскальзывание нет. "
-              "Стоп и тейк в одной свече = стоп. Незакрытые не считаются."]
-    if errors:
-        lines.append(f"Не загрузилось: {errors}")
-    send("\n".join(lines))
+    jobs = [(s, tf) for tf in cfg["tfs"] for s in syms]
+    msg = send(f"⏳ Бэктест запущен ({days} дн., топ-{len(syms)}): 0%")
+    trades, errors, files, done, shown = [], 0, 0, 0, time.time()
+    cores = os.cpu_count() or 2
+    queue, loading, working = iter(jobs), {}, {}
+    ctx = multiprocessing.get_context("spawn")
+    with ThreadPoolExecutor(24) as net, ProcessPoolExecutor(cores, mp_context=ctx) as cpu:
+        while done < len(jobs):
+            while len(loading) + len(working) < cores * 6:
+                job = next(queue, None)
+                if not job:
+                    break
+                sym, tf = job
+                since = start - 200 * TF[tf] * 1000  # запас для EMA и средних
+                loading[net.submit(download, sym, tf, since)] = (sym, tf, since)
+            ready, _ = wait(list(loading) + list(working), return_when=FIRST_COMPLETED)
+            for f in ready:
+                if f in loading:
+                    sym, tf, since = loading.pop(f)
+                    try:
+                        blobs, old, tail, count = f.result()
+                        files += count
+                        fut = cpu.submit(compute, (sym, tf, blobs, old, tail, start, cfg))
+                        working[fut] = since
+                    except Exception as e:
+                        print("bt load", sym, tf, e)
+                        errors += 1
+                        done += 1
+                else:
+                    since = working.pop(f)
+                    done += 1
+                    try:
+                        sym, tf, data, out = f.result()
+                        if data:
+                            cache_put((sym, tf), since, *data)
+                        trades += [dict(zip(("rr", "side", "win", "r", "pct", "time"), x),
+                                        sym=sym, tf=tf) for x in out]
+                    except Exception as e:
+                        print("bt calc", e)
+                        errors += 1
+            if msg and time.time() - shown > 8:
+                shown = time.time()
+                left = (shown - began) / max(done, 1) * (len(jobs) - done) / 60
+                tg("editMessageText", chat_id=CHAT, message_id=msg["message_id"],
+                   text=f"⏳ Бэктест: {done * 100 // len(jobs)}% ({done}/{len(jobs)}) · "
+                        f"осталось примерно {left:.0f} мин")
+    text, png = report(days, cfg, len(syms), trades, time.time() - began,
+                       api_calls[0] - calls0, files, errors)
+    send(text, [BACK])
+    if png:
+        tg("sendPhoto", files={"photo": ("equity.png", png)}, chat_id=CHAT,
+           caption="Кривая капитала (R)")
 
 
 def start_backtest(days):
@@ -663,7 +847,7 @@ def start_backtest(days):
             backtest(days, cfg)
         except Exception as e:
             traceback.print_exc()
-            send(f"Ошибка бэктеста: {e}")
+            send(f"Ошибка бэктеста: {e}", [BACK])
 
     bt_thread = threading.Thread(target=run, daemon=True)
     bt_thread.start()
@@ -676,7 +860,7 @@ def main():
         raise SystemExit("Нет секрета TG_TOKEN")
     S = load_state()
     started, last_check = time.time(), 0
-    while time.time() - started < RUN_SECONDS:
+    while time.time() - started < RUN_SECONDS or (bt_thread and bt_thread.is_alive()):
         try:
             for u in tg("getUpdates", offset=S["offset"], timeout=5) or []:
                 S["offset"] = u["update_id"] + 1
