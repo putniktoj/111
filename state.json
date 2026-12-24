@@ -37,7 +37,7 @@
  "cfg": {
   "gap": 3,
   "grade": "B",
-  "rr": 4,
+  "rr": 5,
   "buf": 0.05,
   "last": "11:00",
   "price": 2,
@@ -47,6 +47,6 @@
   "on": true
  },
  "trades": [],
- "offset": 546686004,
+ "offset": 546686005,
  "watch_day": "2026-12-24"
 }
