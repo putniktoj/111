@@ -37,7 +37,7 @@
  "cfg": {
   "gap": 3,
   "grade": "B",
-  "rr": 3,
+  "rr": 2,
   "buf": 0.1,
   "last": "11:00",
   "price": 2,
@@ -47,6 +47,6 @@
   "on": true
  },
  "trades": [],
- "offset": 546685999,
+ "offset": 546686000,
  "watch_day": ""
 }
