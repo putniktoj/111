@@ -1,1 +1,52 @@
-{"run": true, "tfs": ["15m", "1h", "30m", "4h", "1d"], "top": 200, "tp": 1, "min_rr": 1, "zone": 50, "width": 6, "be": false, "shorts": false, "open": [{"side": "LONG", "entry": 0.003419, "sl": 0.003352644, "tp": 0.0034853560000000002, "rr": 1.0, "t": 1798095600.0, "key": "BEAMXUSDT30mLONG", "sym": "BEAMXUSDT", "tf": "30m", "be": false}], "closed": [], "seen": {"BEAMXUSDT30mLONG": 1798095600.0}, "reset24": 0, "reset7": 0}
+{
+ "run": true,
+ "tfs": [
+  "15m",
+  "1h",
+  "30m",
+  "4h",
+  "1d"
+ ],
+ "top": 200,
+ "tp": 1,
+ "min_rr": 1,
+ "zone": 50,
+ "width": 6,
+ "be": false,
+ "shorts": false,
+ "open": [
+  {
+   "side": "LONG",
+   "entry": 0.003419,
+   "sl": 0.003352644,
+   "tp": 0.0034853560000000002,
+   "rr": 1.0,
+   "t": 1798095600.0,
+   "key": "BEAMXUSDT30mLONG",
+   "sym": "BEAMXUSDT",
+   "tf": "30m",
+   "be": false
+  }
+ ],
+ "closed": [],
+ "seen": {
+  "BEAMXUSDT30mLONG": 1798095600.0
+ },
+ "reset24": 0,
+ "reset7": 0,
+ "cfg": {
+  "gap": 3,
+  "grade": "B",
+  "rr": 3,
+  "buf": 0.1,
+  "last": "11:00",
+  "price": 2,
+  "pmvol": 50000,
+  "risk": 20,
+  "slip": 0.05,
+  "on": true
+ },
+ "trades": [],
+ "offset": 546685994,
+ "watch_day": ""
+}
