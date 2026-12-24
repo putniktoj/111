@@ -1,5 +1,7 @@
 """News Gappers: гэп 3%+ -> новость -> оценка -> закрытие 5м свечи выше PMH -> стоп под PMH -> 3R."""
-import os, re, io, json, time, subprocess, traceback
+import os, re, io, json, time, subprocess, traceback, threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, date
 from zoneinfo import ZoneInfo
 import requests
@@ -11,25 +13,28 @@ TG = os.environ.get("TG_TOKEN", "").strip(); CHAT = os.environ.get("TG_CHAT_ID",
 H = {"APCA-API-KEY-ID": os.environ.get("ALPACA_KEY", ""), "APCA-API-SECRET-KEY": os.environ.get("ALPACA_SECRET", "")}
 DATA, TRADE = "https://data.alpaca.markets", "https://paper-api.alpaca.markets"
 GR = {"C": 0, "B": 1, "A": 2, "A+": 3}
-OPTS = {  # настройки: кнопка переключает значения по кругу
-    "gap": ("Мин. гэп %", [3, 4, 5, 8, 10]),
-    "grade": ("Мин. оценка новости", ["B", "A", "A+"]),
-    "rr": ("Тейк (R)", [3, 2, 4, 5, 1.5]),
-    "buf": ("Стоп ниже PMH %", [0.1, 0.05, 0.2, 0.5]),
-    "last": ("Вход до (Нью-Йорк)", ["11:00", "10:00", "10:30", "12:00", "15:00"]),
-    "price": ("Мин. цена $", [2, 5, 10, 20, 1]),
-    "pmvol": ("Мин. объём премаркета", [50000, 100000, 500000, 10000]),
-    "risk": ("Риск на сделку $", [20, 10, 40, 100]),
-    "slip": ("Проскальзывание % (бэктест)", [0.05, 0, 0.1, 0.3]),
-    "on": ("Сигналы", [True, False]),
+OPTS = {  # ключ: (название, кнопка, варианты, по умолчанию)
+    "gap": ("Мин. гэп", "Гэп: {}%", [3, 4, 5, 6, 8, 10, 15, 20], 3),
+    "grades": ("Оценки новостей (можно несколько)", "Новости: {}", ["A+", "A", "B"], ["A+", "A", "B"]),
+    "rr": ("Тейк (R)", "Тейк: {}R", [1, 1.5, 2, 2.5, 3, 4, 5], 3),
+    "buf": ("Стоп ниже PMH", "Стоп: {}%", [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2], 0.1),
+    "last": ("Вход до (Нью-Йорк)", "Вход до {}", ["09:45", "10:00", "10:30", "11:00", "11:30", "12:00", "13:00", "14:00", "15:00"], "11:00"),
+    "price": ("Мин. цена $", "Цена: ${}+", [1, 2, 3, 5, 10, 20, 50], 2),
+    "pmvol": ("Мин. объём премаркета", "Объём: {}", [10000, 50000, 100000, 250000, 500000, 1000000, 2000000], 50000),
+    "risk": ("Риск на сделку $", "Риск: ${}", [5, 10, 20, 30, 40, 50, 100], 20),
+    "slip": ("Проскальзывание (бэктест)", "Проскальз: {}%", [0, 0.05, 0.1, 0.2, 0.3, 0.5, 1], 0.05),
+    "on": ("Сигналы", "Сигналы: {}", [True, False], True),
 }
+DAYS = [3, 7, 14, 30, 60, 90, 180, 365, 730]
 DEPOSIT = 2000
 
 def load():
     try: s = json.load(open("state.json"))
     except (OSError, ValueError): s = {}
     s.setdefault("cfg", {})
-    for k, (_, v) in OPTS.items(): s["cfg"].setdefault(k, v[0])
+    old = s["cfg"].pop("grade", None)  # настройка из прошлой версии
+    if old: s["cfg"].setdefault("grades", {"B": ["A+", "A", "B"], "A": ["A+", "A"], "A+": ["A+"]}[old])
+    for k, v in OPTS.items(): s["cfg"].setdefault(k, v[3])
     for k, d in (("trades", []), ("offset", 0), ("watch_day", "")): s.setdefault(k, d)
     return s
 
@@ -38,31 +43,44 @@ def save(s, push=False):
     if push and os.environ.get("GITHUB_ACTIONS"):
         subprocess.run("git add state.json && git commit -qm state && git pull -q --rebase && git push -q", shell=True)
 
+CALLS = deque(); LOCK = threading.Lock()
+
+def throttle():
+    while True:
+        with LOCK:
+            now = time.time()
+            while CALLS and now - CALLS[0] > 60: CALLS.popleft()
+            if len(CALLS) < 190: CALLS.append(now); return
+        time.sleep(0.5)
+
 def api(url, **p):
-    for i in range(5):
+    for i in range(6):
+        throttle()
         r = requests.get(url, headers=H, params=p, timeout=30)
         if r.status_code == 429 or r.status_code >= 500: time.sleep(5 * (i + 1)); continue
-        r.raise_for_status(); time.sleep(0.31); return r.json()
+        r.raise_for_status(); return r.json()
     raise RuntimeError("Alpaca не отвечает")
 
 def bars(syms, tf, start, end, feed="sip"):
     if feed == "sip": end = min(end, datetime.now(NY) - timedelta(minutes=16))
-    out = {}
-    if end <= start: return out
-    for i in range(0, len(syms), 100):
-        token = None
+    if end <= start or not syms: return {}
+    def chunk(part):
+        out, token = {}, None
         while True:
-            p = dict(symbols=",".join(syms[i:i+100]), timeframe=tf, start=start.isoformat(), end=end.isoformat(),
+            p = dict(symbols=",".join(part), timeframe=tf, start=start.isoformat(), end=end.isoformat(),
                      feed=feed, limit=10000, adjustment="split")
             if token: p["page_token"] = token
             try: j = api(DATA + "/v2/stocks/bars", **p)
             except requests.HTTPError as e:
-                if feed == "sip" and e.response.status_code == 403: return bars(syms, tf, start, end, "iex")
+                if feed == "sip" and e.response.status_code == 403: return bars(part, tf, start, end, "iex")
                 raise
             for s, b in (j.get("bars") or {}).items():
                 out.setdefault(s, []).extend({**x, "t": datetime.fromisoformat(x["t"].replace("Z", "+00:00")).astimezone(NY)} for x in b)
             token = j.get("next_page_token")
-            if not token: break
+            if not token: return out
+    out = {}
+    with ThreadPoolExecutor(8) as ex:
+        for r in ex.map(chunk, [syms[i:i+100] for i in range(0, len(syms), 100)]): out.update(r)
     return out
 
 def at(d, hm):
@@ -144,11 +162,6 @@ def chart(sym, data, pmh, sig):
     ax.set_title(f"{sym} 5m (время Нью-Йорка)"); buf = io.BytesIO(); fig.tight_layout(); fig.savefig(buf, format="png", dpi=110); plt.close(fig)
     return buf.getvalue()
 
-def menu(s):
-    c = s["cfg"]
-    kb = [[{"text": f"{n}: {('ВКЛ' if c[k] else 'ПАУЗА') if k == 'on' else c[k]}", "callback_data": k}] for k, (n, _) in OPTS.items()]
-    say("Настройки (нажимай, чтобы менять):\n/stats - статистика\n/backtest 30 - бэктест (дней, до 90)", kb)
-
 def stats_text(rs, title):
     if not rs: return title + ": сделок нет"
     win = sum(r for r in rs if r > 0); loss = -sum(r for r in rs if r < 0)
@@ -158,43 +171,125 @@ def stats_text(rs, title):
     return (f"{title}\nСделок: {len(rs)}\nПрибыльных: {sum(r>0 for r in rs)/len(rs)*100:.0f}%\nИтого: {sum(rs):+.1f}R\n"
             f"Средняя: {sum(rs)/len(rs):+.2f}R\nProfit factor: {pf}\nМакс. просадка: {dd:.1f}R")
 
-def backtest(s, days):
-    c = s["cfg"]; today = datetime.now(NY).date()
-    cal = calendar(today - timedelta(days=days + 10), today - timedelta(days=1))
-    test = [x for x in cal if date.fromisoformat(x["date"]) >= today - timedelta(days=days)]
-    say(f"Бэктест за {days} дн. запущен. Это может занять 10-30 минут.")
-    daily = bars(universe(), "1Day", at(date.fromisoformat(cal[0]["date"]), "0:00"), at(today, "0:00"))
-    cand = {}
-    for sym, b in daily.items():
-        for p, d in zip(b, b[1:]):
-            gap = (d["o"] / p["c"] - 1) * 100
-            if gap >= c["gap"] and d["o"] >= c["price"] and p["v"] >= 100000:
-                cand.setdefault(d["t"].date().isoformat(), []).append((gap, sym, p["c"]))
-    trades = []
-    for n, x in enumerate(test):
-        d = date.fromisoformat(x["date"]); close = at(d, x["close"])
-        prev = [y for y in cal if y["date"] < x["date"]]
-        if not prev: continue
-        nstart = at(date.fromisoformat(prev[-1]["date"]), prev[-1]["close"])
-        top = sorted(cand.get(x["date"], []), reverse=True)[:40]
-        all5 = bars([t[1] for t in top], "5Min", at(d, "4:00"), close)
-        for _, sym, pc in top:
-            b = all5.get(sym, []); op = at(d, x["open"])
-            info = premarket([y for y in b if y["t"] < op], pc, c)
-            if not info: continue
-            reg = [y for y in b if op <= y["t"] < close]
-            sig = entry_signal(reg, info["pmh"], c, d)
-            if not sig: continue
-            nw = news(sym, nstart, sig["time"])
-            if not nw or GR[nw[0]] < GR[c["grade"]]: continue
-            e = sig["entry"] * (1 + c["slip"] / 100)
-            res = result(reg[sig["i"] + 1:], e, sig["stop"], e + c["rr"] * (e - sig["stop"]), True)
-            if res: trades.append((x["date"], sym, nw[0], res[0]))
-        if n % 5 == 4: say(f"Бэктест: {n+1}/{len(test)} дней")
-    say(stats_text([t[3] for t in trades], f"Бэктест {days} дн. (топ-40 гэпов в день)"))
-    if trades:
-        csv = "date,symbol,grade,R\n" + "".join(f"{a},{b},{g},{r:.2f}\n" for a, b, g, r in trades)
-        tg("sendDocument", chat_id=CHAT, files={"document": ("backtest.csv", csv)})
+CACHE = {"day": None, "days": 0, "cand": {}, "m5": {}, "news": {}}
+BT = threading.Lock()
+
+def candidates(cal, today, days):
+    """Дни с гэпом по всему рынку. Считается один раз, потом берётся из памяти."""
+    if CACHE["day"] != today: CACHE.update(day=today, days=0, cand={}, m5={}, news={})
+    if CACHE["days"] >= days: return CACHE["cand"]
+    syms = universe(); cand = {}
+    start = at(date.fromisoformat(cal[0]["date"]), "0:00")
+    for i in range(0, len(syms), 800):  # порциями, чтобы не держать всё в памяти
+        for sym, b in bars(syms[i:i+800], "1Day", start, at(today, "0:00")).items():
+            for p, d in zip(b, b[1:]):
+                gap = (d["o"] / p["c"] - 1) * 100
+                if gap >= 3 and d["o"] >= 1 and p["v"] >= 100000:
+                    cand.setdefault(d["t"].date().isoformat(), []).append((gap, sym, p["c"], d["o"]))
+    CACHE.update(days=days, cand=cand)
+    return cand
+
+def day_news(day, syms, start, end):
+    need = [x for x in syms if (x, day) not in CACHE["news"]]
+    if not need: return
+    found = {x: [] for x in need}; token = None
+    while True:
+        p = dict(symbols=",".join(need), start=start.isoformat(), end=end.isoformat(), limit=50, sort="desc")
+        if token: p["page_token"] = token
+        j = api(DATA + "/v1beta1/news", **p)
+        for n in j.get("news", []):
+            if len(n.get("symbols", [])) > 3: continue
+            t = datetime.fromisoformat(n["created_at"].replace("Z", "+00:00"))
+            for x in n["symbols"]:
+                if x in found: found[x].append((t, grade_text(n["headline"], n.get("summary", ""))))
+        token = j.get("next_page_token")
+        if not token: break
+    for x in need: CACHE["news"][(x, day)] = found[x]
+
+def test_day(x, nstart, cand, c):
+    day = x["date"]; d = date.fromisoformat(day); op, close = at(d, x["open"]), at(d, x["close"])
+    top = sorted((t for t in cand.get(day, []) if t[0] >= c["gap"] and t[3] >= c["price"]), reverse=True)[:40]
+    need = [t[1] for t in top if (t[1], day) not in CACHE["m5"]]
+    got = bars(need, "5Min", at(d, "4:00"), close)
+    for sym in need: CACHE["m5"][(sym, day)] = got.get(sym, [])
+    sigs = []
+    for _, sym, pc, _ in top:
+        b = CACHE["m5"][(sym, day)]
+        info = premarket([y for y in b if y["t"] < op], pc, c)
+        if not info: continue
+        reg = [y for y in b if op <= y["t"] < close]
+        sig = entry_signal(reg, info["pmh"], c, d)
+        if sig: sigs.append((sym, sig, reg))
+    day_news(day, [z[0] for z in sigs], nstart, close)
+    out = []
+    for sym, sig, reg in sigs:
+        seen = [g for t, g in CACHE["news"][(sym, day)] if t <= sig["time"]][:15]
+        g = max(seen, key=GR.get) if seen else None
+        if g not in c["grades"]: continue
+        e = sig["entry"] * (1 + c["slip"] / 100)
+        res = result(reg[sig["i"] + 1:], e, sig["stop"], e + c["rr"] * (e - sig["stop"]), True)
+        if res: out.append((day, sym, g, res[0]))
+    return out
+
+def backtest(c, days):
+    began = time.time()
+    try:
+        today = datetime.now(NY).date()
+        msg = tg("sendMessage", chat_id=CHAT, text=f"Бэктест {days} дн.: загружаю рынок...").get("result", {}).get("message_id")
+        def progress(t): tg("editMessageText", chat_id=CHAT, message_id=msg, text=t)
+        cal = calendar(today - timedelta(days=days + 10), today - timedelta(days=1))
+        first = (today - timedelta(days=days)).isoformat()
+        jobs = [(x, at(date.fromisoformat(p["date"]), p["close"])) for p, x in zip(cal, cal[1:]) if x["date"] >= first]
+        cand = candidates(cal, today, days)
+        trades = []; shown = time.time()
+        with ThreadPoolExecutor(6) as ex:
+            for n, r in enumerate(ex.map(lambda j: test_day(j[0], j[1], cand, c), jobs), 1):
+                trades += r
+                if time.time() - shown > 5: progress(f"Бэктест {days} дн.: {n}/{len(jobs)} дней"); shown = time.time()
+        progress(f"Бэктест {days} дн. готов за {int(time.time() - began)} сек.")
+        say(stats_text([t[3] for t in trades], f"Бэктест {days} дн. (топ-40 гэпов в день)") +
+            f"\n\nГэп {c['gap']}% | новости {','.join(c['grades'])} | тейк {c['rr']}R | стоп {c['buf']}%\n"
+            f"Вход до {c['last']} | цена ${c['price']}+ | объём {c['pmvol']} | проскальзывание {c['slip']}%")
+        if trades:
+            csv = "date,symbol,grade,R\n" + "".join(f"{a},{b},{g},{r:.2f}\n" for a, b, g, r in trades)
+            tg("sendDocument", chat_id=CHAT, files={"document": (f"backtest_{days}.csv", csv)})
+    except Exception as e:
+        traceback.print_exc(); say(f"Ошибка бэктеста: {str(e)[:300]}")
+    finally: BT.release()
+
+def start_backtest(s, days):
+    if not BT.acquire(blocking=False): say("Бэктест уже идёт, дождись результата."); return
+    threading.Thread(target=backtest, args=(json.loads(json.dumps(s["cfg"])), days), daemon=True).start()
+
+# ---------- меню (всегда одно сообщение) ----------
+def label(k, v):
+    if k == "grades": return ",".join(v)
+    if k == "on": return "ВКЛ" if v else "ПАУЗА"
+    if k == "pmvol": return f"{v//1000000}М" if v >= 1000000 else f"{v//1000}к"
+    return v
+
+def grid(buttons, n=2): return [buttons[i:i+n] for i in range(0, len(buttons), n)]
+
+def btn(text, data): return {"text": text, "callback_data": data}
+
+def view(s, page):
+    c = s["cfg"]
+    if page == "bt":
+        return "Бэктест: за сколько дней?", grid([btn(f"{d} дн.", f"b:{d}") for d in DAYS]) + [[btn("« Назад", "m")]]
+    if page in OPTS:
+        name, _, vals, _ = OPTS[page]; cur = c[page]
+        on = lambda v: v in cur if page == "grades" else v == cur
+        kb = grid([btn(("✅ " if on(v) else "") + str(label(page, [v] if page == "grades" else v)), f"s:{page}:{i}") for i, v in enumerate(vals)])
+        return name + ":", kb + [[btn("« Назад", "m")]]
+    kb = grid([btn(t.format(label(k, c[k])), f"o:{k}") for k, (_, t, _, _) in OPTS.items()])
+    return "Настройки:", kb + [[btn("📊 Бэктест", "o:bt"), btn("📈 Статистика", "st")]]
+
+def menu(s, page="m", mid=None):
+    text, kb = view(s, page)
+    p = dict(chat_id=CHAT, text=text, reply_markup=json.dumps({"inline_keyboard": kb}))
+    if mid: tg("editMessageText", message_id=mid, **p)
+    else: tg("sendMessage", **p)
+
 
 def commands(s, wait=20):
     j = tg("getUpdates", offset=s["offset"], timeout=wait)
@@ -206,18 +301,35 @@ def commands(s, wait=20):
             if m: tg("sendMessage", chat_id=m["chat"]["id"], text=f"Твой chat id: {m['chat']['id']}. Впиши это число в секрет TG_CHAT_ID и перезапусти бота.")
             continue
         if cb:
-            k = cb["data"]; vals = OPTS[k][1]; cur = s["cfg"][k]
-            s["cfg"][k] = vals[(vals.index(cur) + 1) % len(vals)] if cur in vals else vals[0]
-            tg("answerCallbackQuery", callback_query_id=cb["id"]); save(s, True); menu(s); continue
+            tg("answerCallbackQuery", callback_query_id=cb["id"])
+            a = cb["data"].split(":"); mid = m["message_id"]
+            if a[0] == "o": menu(s, a[1], mid)
+            elif a[0] == "s" and a[1] in OPTS:
+                k = a[1]; v = OPTS[k][2][int(a[2])]
+                if k == "grades":
+                    new = [g for g in OPTS[k][2] if (g in s["cfg"][k]) != (g == v)]
+                    if new: s["cfg"][k] = new  # хотя бы одна оценка должна остаться
+                    menu(s, k, mid)
+                else:
+                    s["cfg"][k] = v; menu(s, "m", mid)
+                save(s, True)
+            elif a[0] == "b":
+                menu(s, "m", mid); save(s, True); start_backtest(s, int(a[1]))
+            elif a[0] == "st": show_stats(s)
+            else: menu(s, "m", mid)
+            continue
         t = m.get("text", "").split()
         save(s, True)  # чтобы команда не выполнилась повторно после сбоя
         if not t: continue
-        if t[0] in ("/start", "/settings"): menu(s)
-        elif t[0] == "/stats":
-            opened = [x["sym"] for x in s["trades"] if x["r"] is None]
-            say(stats_text([x["r"] for x in s["trades"] if x["r"] is not None], "Статистика сигналов") + f"\nОткрытые: {', '.join(opened) or 'нет'}")
+        if t[0] in ("/start", "/settings", "/menu"): menu(s)
+        elif t[0] == "/stats": show_stats(s)
         elif t[0] == "/backtest":
-            backtest(s, max(5, min(90, int(t[1]))) if len(t) > 1 and t[1].isdigit() else 30)
+            if len(t) > 1 and t[1].isdigit(): start_backtest(s, max(3, min(730, int(t[1]))))
+            else: menu(s, "bt")
+
+def show_stats(s):
+    opened = [x["sym"] for x in s["trades"] if x["r"] is None]
+    say(stats_text([x["r"] for x in s["trades"] if x["r"] is not None], "Статистика сигналов") + f"\nОткрытые: {', '.join(opened) or 'нет'}")
 
 # ---------- живой сканер ----------
 def gappers(s, day, nstart):
@@ -233,6 +345,11 @@ def gappers(s, day, nstart):
                 pre.append((tr["p"] / prev - 1, sym))
     top = [x[1] for x in sorted(pre, reverse=True)[:80]]
     pm = bars(top, "5Min", at(day, "4:00"), at(day, "9:29"))
+    now = datetime.now(NY)
+    if now < at(day, "9:46"):  # свежие минуты премаркета, которых ещё нет в задержанных SIP-данных
+        for sym, b in bars(top, "5Min", now - timedelta(minutes=20), at(day, "9:29"), "iex").items():
+            have = {x["t"] for x in pm.get(sym, [])}
+            pm[sym] = sorted(pm.get(sym, []) + [x for x in b if x["t"] not in have], key=lambda x: x["t"])
     dl = bars(top, "1Day", at(day - timedelta(days=10), "0:00"), at(day, "0:00"))
     out = {}
     for sym in top:
@@ -240,7 +357,7 @@ def gappers(s, day, nstart):
         info = premarket(pm.get(sym), dl[sym][-1]["c"], c)
         if not info: continue
         nw = news(sym, nstart, datetime.now(NY))
-        if nw and GR[nw[0]] >= GR[c["grade"]]: out[sym] = {**info, "grade": nw[0], "head": nw[1], "url": nw[2]}
+        if nw and nw[0] in c["grades"]: out[sym] = {**info, "grade": nw[0], "head": nw[1], "url": nw[2]}
     return out
 
 def scan(s, day, op, close, watch):
@@ -307,9 +424,9 @@ def main():
                         if res: t["r"] = res[0]
             if not sess: continue
             op, close, nstart = sess
-            # полный премаркет по SIP доступен с 9:46; пересканируем после изменения настроек
-            key = json.dumps(s["cfg"], sort_keys=True)
-            if op + timedelta(minutes=16) <= now < at(day, s["cfg"]["last"]) and now < close and built != key:
+            # первый список до открытия, уточнение в 9:46 по полным SIP; пересканируем после изменения настроек
+            key = json.dumps(s["cfg"], sort_keys=True) + str(now >= op + timedelta(minutes=16))
+            if op - timedelta(minutes=10) <= now < at(day, s["cfg"]["last"]) and now < close and built != key:
                 watch = gappers(s, day, nstart); built = key
                 if s["watch_day"] != day.isoformat():
                     s["watch_day"] = day.isoformat(); save(s, True)
