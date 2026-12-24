@@ -7,7 +7,7 @@ import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 NY = ZoneInfo("America/New_York"); TJ = ZoneInfo("Asia/Dushanbe")
-TG = os.environ.get("TG_TOKEN", ""); CHAT = str(os.environ.get("TG_CHAT_ID", ""))
+TG = os.environ.get("TG_TOKEN", "").strip(); CHAT = os.environ.get("TG_CHAT_ID", "").strip()
 H = {"APCA-API-KEY-ID": os.environ.get("ALPACA_KEY", ""), "APCA-API-SECRET-KEY": os.environ.get("ALPACA_SECRET", "")}
 DATA, TRADE = "https://data.alpaca.markets", "https://paper-api.alpaca.markets"
 GR = {"C": 0, "B": 1, "A": 2, "A+": 3}
@@ -203,7 +203,7 @@ def commands(s, wait=20):
         s["offset"] = u["update_id"] + 1
         cb = u.get("callback_query"); m = (cb or {}).get("message") or u.get("message") or {}
         if str(m.get("chat", {}).get("id")) != CHAT:
-            if not CHAT and m: tg("sendMessage", chat_id=m["chat"]["id"], text=f"Твой chat id: {m['chat']['id']}")
+            if m: tg("sendMessage", chat_id=m["chat"]["id"], text=f"Твой chat id: {m['chat']['id']}. Впиши это число в секрет TG_CHAT_ID и перезапусти бота.")
             continue
         if cb:
             k = cb["data"]; vals = OPTS[k][1]; cur = s["cfg"][k]
@@ -272,7 +272,22 @@ def scan(s, day, op, close, watch):
         s["trades"].append({"sym": sym, "day": day.isoformat(), "time": sig["time"].isoformat(), "entry": sig["entry"],
                             "stop": sig["stop"], "tp": sig["tp"], "r": None}); save(s, True)
 
+def check():
+    """Проверка Telegram при запуске: результат виден в логе GitHub."""
+    log = lambda *a: print(*a, flush=True)
+    me = tg("getMe"); log("ТОКЕН:", "OK @" + me["result"]["username"] if me.get("ok") else "НЕВЕРНЫЙ TG_TOKEN")
+    tg("deleteWebhook")
+    tg("setMyCommands", commands=json.dumps([{"command": "start", "description": "Настройки"},
+        {"command": "stats", "description": "Статистика"}, {"command": "backtest", "description": "Бэктест за 30 дней"}]))
+    log("CHAT_ID задан:", bool(CHAT))
+    if CHAT:
+        r = tg("sendMessage", chat_id=CHAT, text="Бот запущен. Напиши /start")
+        log("СООБЩЕНИЕ:", "OK" if r.get("ok") else r.get("description"))
+    u = tg("getUpdates", timeout=0)
+    log("КОМАНДЫ:", "OK" if u.get("ok") else u.get("description"))
+
 def main():
+    check()
     s = load(); start = time.time(); watch = {}; day = None; sess = None; last = built = 0
     while time.time() - start < 5.6 * 3600:
         try:
