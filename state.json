@@ -36,7 +36,6 @@
  "reset7": 0,
  "cfg": {
   "gap": 3,
-  "grade": "B",
   "rr": 5,
   "buf": 0.05,
   "last": "11:00",
@@ -44,9 +43,14 @@
   "pmvol": 50000,
   "risk": 20,
   "slip": 0.05,
-  "on": true
+  "on": true,
+  "grades": [
+   "A+",
+   "A",
+   "B"
+  ]
  },
  "trades": [],
- "offset": 546686009,
+ "offset": 546686010,
  "watch_day": "2026-12-24"
 }
