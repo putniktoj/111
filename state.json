@@ -38,7 +38,7 @@
   "gap": 3,
   "grade": "B",
   "rr": 4,
-  "buf": 0.1,
+  "buf": 0.05,
   "last": "11:00",
   "price": 2,
   "pmvol": 50000,
@@ -47,6 +47,6 @@
   "on": true
  },
  "trades": [],
- "offset": 546686003,
+ "offset": 546686004,
  "watch_day": "2026-12-24"
 }
