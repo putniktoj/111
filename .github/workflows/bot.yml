@@ -1,23 +1,23 @@
-name: POC Retest Screener
+name: news-gappers
 on:
+  schedule: [{cron: "17 */2 * * *"}]
   workflow_dispatch:
-  schedule:
-    - cron: "*/20 * * * *"
-concurrency:
-  group: poc-bot
-  cancel-in-progress: false
-permissions:
-  contents: write
+concurrency: {group: bot, cancel-in-progress: false}
+permissions: {contents: write}
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 358
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
+        with: {ref: "${{ github.ref_name }}"}
       - uses: actions/setup-python@v5
-        with: {python-version: "3.12", cache: pip}
+        with: {python-version: "3.12"}
       - run: pip install -r requirements.txt
+      - run: git config user.name bot && git config user.email bot@users.noreply.github.com
       - run: python bot.py
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
