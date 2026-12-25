@@ -27,6 +27,7 @@ OPTS = {  # ключ: (название, кнопка, варианты, по у
     "pmvol": ("Мин. объём премаркета", "Объём: {}", [10000, 50000, 100000, 250000, 500000, 1000000, 2000000], 50000),
     "risk": ("Риск на сделку $", "Риск: ${}", [5, 10, 20, 30, 40, 50, 100], 20),
     "slip": ("Проскальзывание (бэктест)", "Проскальз: {}%", [0, 0.05, 0.1, 0.2, 0.3, 0.5, 1], 0.05),
+    "show": ("Графики сделок после бэктеста", "Графики: {}", [0, 10, 30, 50, 100, 100000], 100000),
     "on": ("Сигналы", "Сигналы: {}", [True, False], True),
 }
 DAYS = [3, 7, 14, 30, 60, 90, 180, 365, 730]
@@ -160,7 +161,14 @@ def say(text, kb=None):
     if kb: p["reply_markup"] = json.dumps({"inline_keyboard": kb})
     tg("sendMessage", **p)
 
-def chart(sym, data, pmh, sig, tf):
+PLT = threading.Lock(); STOP = threading.Event()
+
+def chart(sym, data, pmh, sig, tf, day=""):
+    PLT.acquire()
+    try: return draw(sym, data, pmh, sig, tf, day)
+    finally: PLT.release()
+
+def draw(sym, data, pmh, sig, tf, day):
     fig, ax = plt.subplots(figsize=(10, 5))
     for x, b in enumerate(data):
         col = "g" if b["c"] >= b["o"] else "r"
@@ -170,7 +178,7 @@ def chart(sym, data, pmh, sig, tf):
     for v, n, col in ((pmh, "PMH", "blue"), (sig["entry"], "Entry", "black"), (sig["stop"], "SL", "red"), (sig["tp"], "TP", "green")):
         ax.axhline(v, color=col, ls="--", lw=1); ax.text(len(data), v, f" {n} {v:.2f}", color=col, va="center")
     ticks = range(0, len(data), max(1, len(data) // 8)); ax.set_xticks(ticks); ax.set_xticklabels([data[i]["t"].strftime("%H:%M") for i in ticks])
-    ax.set_title(f"{sym} {tf}m (время Нью-Йорка)"); buf = io.BytesIO(); fig.tight_layout(); fig.savefig(buf, format="png", dpi=110); plt.close(fig)
+    ax.set_title(f"{sym} {tf}m {day} (время Нью-Йорка)"); buf = io.BytesIO(); fig.tight_layout(); fig.savefig(buf, format="png", dpi=110); plt.close(fig)
     return buf.getvalue()
 
 def stats_text(rs, title):
@@ -212,7 +220,7 @@ def day_news(day, syms, start, end):
             if len(n.get("symbols", [])) > 3: continue
             t = datetime.fromisoformat(n["created_at"].replace("Z", "+00:00"))
             for x in n["symbols"]:
-                if x in found: found[x].append((t, grade_text(n["headline"], n.get("summary", ""))))
+                if x in found: found[x].append((t, grade_text(n["headline"], n.get("summary", "")), n["headline"]))
         token = j.get("next_page_token")
         if not token: break
     for x in need: CACHE["news"][(x, day)] = found[x]
@@ -236,16 +244,20 @@ def test_day(x, nstart, cand, c):
         src = CACHE["m1" if c["tf"] == 1 else "m5"][(sym, day)]
         reg = [y for y in src if op <= y["t"] < close]
         sig = entry_signal(reg, info["pmh"], c, d)
-        if sig: sigs.append((sym, sig, reg))
+        if sig: sigs.append((sym, sig, reg, info))
     day_news(day, [z[0] for z in sigs], nstart, close)
     out = []
-    for sym, sig, reg in sigs:
-        seen = [g for t, g in CACHE["news"][(sym, day)] if t <= sig["time"]][:15]
-        g = max(seen, key=GR.get) if seen else None
+    for sym, sig, reg, info in sigs:
+        seen = [(g, h) for t, g, h in CACHE["news"][(sym, day)] if t <= sig["time"]][:15]
+        g, head = max(seen, key=lambda z: GR[z[0]]) if seen else (None, "")
         if g not in c["grades"]: continue
         e = sig["entry"] * (1 + c["slip"] / 100)
         res = result(reg[sig["i"] + 1:], e, sig["stop"], e + c["rr"] * (e - sig["stop"]), True)
-        if res: out.append((day, sym, g, res[0]))
+        if not res: continue
+        i = sig["i"]; tp = e + c["rr"] * (e - sig["stop"])
+        j = next((k for k in range(i + 1, len(reg)) if reg[k]["l"] <= sig["stop"] or reg[k]["h"] >= tp), len(reg) - 1)
+        out.append((day, sym, g, res[0], {"why": res[1], "head": head, "gap": info["gap"], "pmh": info["pmh"], "bar": reg[i],
+                    "sig": {**sig, "entry": e, "tp": tp}, "data": reg[max(0, i - 30):j + 8], "out": reg[j]["t"]}))
     return out
 
 def backtest(c, days):
@@ -268,11 +280,33 @@ def backtest(c, days):
             f"\n\nГэп {c['gap']}% | новости {','.join(c['grades'])} | свеча {c['tf']}м | стоп {label('sl', c['sl'])} | отступ {c['buf']}% | тело {c['body']}%+ | полнота {c['fill']}%+ | тейк {c['rr']}R\n"
             f"Вход до {c['last']} | цена ${c['price']}+ | объём {c['pmvol']} | проскальзывание {c['slip']}%")
         if trades:
-            csv = "date,symbol,grade,R\n" + "".join(f"{a},{b},{g},{r:.2f}\n" for a, b, g, r in trades)
+            csv = "date,symbol,grade,R\n" + "".join(f"{a},{b},{g},{r:.2f}\n" for a, b, g, r, _ in trades)
             tg("sendDocument", chat_id=CHAT, files={"document": (f"backtest_{days}.csv", csv)})
+            send_trades(trades, c)
     except Exception as e:
         traceback.print_exc(); say(f"Ошибка бэктеста: {str(e)[:300]}")
     finally: BT.release()
+
+def send_trades(trades, c):
+    part = trades[-c["show"]:] if c["show"] else []
+    if not part: return
+    STOP.clear()
+    say(f"Отправляю сделки: {len(part)}", [[btn("⏹ Остановить", "stop")]])
+    for n, (day, sym, g, r, x) in enumerate(part, 1):
+        if STOP.is_set(): say("Отправка остановлена."); return
+        sig, b = x["sig"], x["bar"]
+        body = (b["c"] - b["o"]) / b["o"] * 100
+        text = (f"{n}/{len(part)} | {sym} LONG | {day}\n{'✅' if r > 0 else '❌'} {r:+.2f}R ({x['why']}, {x['out']:%H:%M})\n\n"
+                f"Вход {sig['entry']:.2f} в {sig['time']:%H:%M}\nСтоп {sig['stop']:.2f}\nТейк {sig['tp']:.2f} ({c['rr']}R)\n"
+                f"Риск на акцию: {sig['entry'] - sig['stop']:.2f}\n\nПочему вход: гэп +{x['gap']:.1f}%, новость {g}, "
+                f"свеча {c['tf']}м (тело {body:.1f}%) закрылась выше PMH {x['pmh']:.2f}.\nНовость: {x['head'][:300]}")
+        png = chart(sym, x["data"], x["pmh"], sig, c["tf"], day)
+        for _ in range(3):
+            res = tg("sendPhoto", chat_id=CHAT, caption=text[:1024], files={"photo": ("c.png", png)})
+            if res.get("ok"): break
+            time.sleep(res.get("parameters", {}).get("retry_after", 5))
+        time.sleep(3)  # лимит Telegram на сообщения
+    say("Все сделки отправлены.")
 
 def start_backtest(s, days):
     if not BT.acquire(blocking=False): say("Бэктест уже идёт, дождись результата."); return
@@ -280,6 +314,7 @@ def start_backtest(s, days):
 
 # ---------- меню (всегда одно сообщение) ----------
 def label(k, v):
+    if k == "show": return "все" if v == 100000 else v or "нет"
     if k == "sl": return "за свечу" if v == "low" else "под PMH"
     if k == "grades": return ",".join(v)
     if k == "on": return "ВКЛ" if v else "ПАУЗА"
@@ -334,6 +369,7 @@ def commands(s, wait=20):
             elif a[0] == "b":
                 menu(s, "m", mid); save(s, True); start_backtest(s, int(a[1]))
             elif a[0] == "st": show_stats(s)
+            elif a[0] == "stop": STOP.set()
             else: menu(s, "m", mid)
             continue
         t = m.get("text", "").split()
@@ -341,6 +377,7 @@ def commands(s, wait=20):
         if not t: continue
         if t[0] in ("/start", "/settings", "/menu"): menu(s)
         elif t[0] == "/stats": show_stats(s)
+        elif t[0] == "/stop": STOP.set()
         elif t[0] == "/backtest":
             if len(t) > 1 and t[1].isdigit(): start_backtest(s, max(3, min(730, int(t[1]))))
             else: menu(s, "bt")
