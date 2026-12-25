@@ -16,8 +16,12 @@ GR = {"C": 0, "B": 1, "A": 2, "A+": 3}
 OPTS = {  # ключ: (название, кнопка, варианты, по умолчанию)
     "gap": ("Мин. гэп", "Гэп: {}%", [3, 4, 5, 6, 8, 10, 15, 20], 3),
     "grades": ("Оценки новостей (можно несколько)", "Новости: {}", ["A+", "A", "B"], ["A+", "A", "B"]),
+    "tf": ("Свеча пробоя (минут)", "Свеча: {}м", [1, 5], 1),
+    "sl": ("Где стоп", "Стоп: {}", ["low", "pmh"], "low"),
+    "body": ("Мин. тело свечи (% от цены)", "Тело: {}%+", [0, 0.3, 0.5, 1, 1.5, 2, 3], 0.5),
+    "fill": ("Мин. доля тела в свече", "Полнота: {}%+", [0, 30, 50, 60, 70, 80], 50),
     "rr": ("Тейк (R)", "Тейк: {}R", [1, 1.5, 2, 2.5, 3, 4, 5], 3),
-    "buf": ("Стоп ниже PMH", "Стоп: {}%", [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2], 0.1),
+    "buf": ("Отступ стопа вниз", "Отступ: {}%", [0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2], 0.1),
     "last": ("Вход до (Нью-Йорк)", "Вход до {}", ["09:45", "10:00", "10:30", "11:00", "11:30", "12:00", "13:00", "14:00", "15:00"], "11:00"),
     "price": ("Мин. цена $", "Цена: ${}+", [1, 2, 3, 5, 10, 20, 50], 2),
     "pmvol": ("Мин. объём премаркета", "Объём: {}", [10000, 50000, 100000, 250000, 500000, 1000000, 2000000], 50000),
@@ -94,10 +98,10 @@ def universe():
     return [x["symbol"] for x in a if x["tradable"] and x["exchange"] in ("NYSE", "NASDAQ", "AMEX") and x["symbol"].isalpha()]
 
 # ---------- новости ----------
-BAD = r"offering|downgrad|lawsuit|investigat|misses|cuts |lowers|bankrupt|delist|reverse split|dilut|halts trial|fails"
+BAD = r"offering|downgrad|lawsuit|investigat|misses|cuts |lowers|bankrupt|delist|reverse split|dilut|halts trial|fails|reject|complete response letter|clinical hold"
 GRADES = [("A+", r"fda (grants )?approv|to be acquired|to acquire .*(premium|per share)|merger agreement|buyout|takeover"),
-          ("A", r"beats|raises .*(guidance|outlook)|record (revenue|results)|awarded|contract|phase (2|3).*(positive|meets|met)|breakthrough"),
-          ("B", r"upgrad|price target|partnership|collaborat|agreement|launch|announces|clearance|buyback|repurchase")]
+          ("A", r"beats|raises .*(guidance|outlook)|record (revenue|results)|raises .*(forecast|sees )|(guidance|outlook) above|fda .*(fast track|priority review|designation)|awarded|contract|phase (2|3).*(positive|meets|met)|breakthrough"),
+          ("B", r"upgrad|price target|partnership|partners with|teams up|earnings|results|guidance|sees (q[1-4]|fy)|fda|collaborat|agreement|launch|announces|clearance|buyback|repurchase")]
 
 def grade_text(head, summary=""):
     if re.search(BAD, head.lower()): return "C"
@@ -122,14 +126,21 @@ def premarket(pm, prev_close, c):
     if gap < c["gap"] or vol < c["pmvol"] or pm[-1]["c"] < c["price"]: return None
     return {"pmh": max(b["h"] for b in pm), "gap": gap, "vol": vol}
 
+def full_candle(b, c):
+    """Зелёная свеча с заметным телом, а не чёрточка с тенями."""
+    body = b["c"] - b["o"]; size = b["h"] - b["l"]
+    return body > 0 and body / b["o"] * 100 >= c["body"] and body / size * 100 >= c["fill"]
+
 def entry_signal(reg, pmh, c, day):
-    """Первая ЗАКРЫТАЯ 5м свеча регулярной сессии с close > PMH."""
+    """Первая ЗАКРЫТАЯ свеча (1м или 5м) регулярной сессии с close > PMH."""
+    step = timedelta(minutes=c["tf"])
     for i, b in enumerate(reg):
-        if b["t"] + timedelta(minutes=5) > at(day, c["last"]): break
-        if b["c"] > pmh:
-            stop = pmh * (1 - c["buf"] / 100)
+        if b["t"] + step > at(day, c["last"]): break
+        if b["c"] > pmh and full_candle(b, c):
+            stop = (b["l"] if c["sl"] == "low" else pmh) * (1 - c["buf"] / 100)
+            if stop >= b["c"]: return None
             return {"i": i, "entry": b["c"], "stop": stop, "tp": b["c"] + c["rr"] * (b["c"] - stop),
-                    "time": b["t"] + timedelta(minutes=5)}
+                    "time": b["t"] + step}
 
 def result(after, e, stop, tp, closed):
     """(R, причина) или None. Если стоп и тейк в одной свече, считаем стоп."""
@@ -149,17 +160,17 @@ def say(text, kb=None):
     if kb: p["reply_markup"] = json.dumps({"inline_keyboard": kb})
     tg("sendMessage", **p)
 
-def chart(sym, data, pmh, sig):
+def chart(sym, data, pmh, sig, tf):
     fig, ax = plt.subplots(figsize=(10, 5))
     for x, b in enumerate(data):
         col = "g" if b["c"] >= b["o"] else "r"
         ax.vlines(x, b["l"], b["h"], color=col, lw=1)
         ax.bar(x, abs(b["c"] - b["o"]) or 0.001, bottom=min(b["o"], b["c"]), color=col, width=0.7)
-        if b["t"] + timedelta(minutes=5) == sig["time"]: ax.annotate("ВХОД", (x, b["l"]), (x, b["l"] * 0.985), ha="center", arrowprops={"arrowstyle": "->"})
+        if b["t"] + timedelta(minutes=tf) == sig["time"]: ax.annotate("ВХОД", (x, b["l"]), (x, b["l"] * 0.985), ha="center", arrowprops={"arrowstyle": "->"})
     for v, n, col in ((pmh, "PMH", "blue"), (sig["entry"], "Entry", "black"), (sig["stop"], "SL", "red"), (sig["tp"], "TP", "green")):
         ax.axhline(v, color=col, ls="--", lw=1); ax.text(len(data), v, f" {n} {v:.2f}", color=col, va="center")
-    ax.set_xticks(range(0, len(data), 12)); ax.set_xticklabels([data[i]["t"].strftime("%H:%M") for i in range(0, len(data), 12)])
-    ax.set_title(f"{sym} 5m (время Нью-Йорка)"); buf = io.BytesIO(); fig.tight_layout(); fig.savefig(buf, format="png", dpi=110); plt.close(fig)
+    ticks = range(0, len(data), max(1, len(data) // 8)); ax.set_xticks(ticks); ax.set_xticklabels([data[i]["t"].strftime("%H:%M") for i in ticks])
+    ax.set_title(f"{sym} {tf}m (время Нью-Йорка)"); buf = io.BytesIO(); fig.tight_layout(); fig.savefig(buf, format="png", dpi=110); plt.close(fig)
     return buf.getvalue()
 
 def stats_text(rs, title):
@@ -171,12 +182,12 @@ def stats_text(rs, title):
     return (f"{title}\nСделок: {len(rs)}\nПрибыльных: {sum(r>0 for r in rs)/len(rs)*100:.0f}%\nИтого: {sum(rs):+.1f}R\n"
             f"Средняя: {sum(rs)/len(rs):+.2f}R\nProfit factor: {pf}\nМакс. просадка: {dd:.1f}R")
 
-CACHE = {"day": None, "days": 0, "cand": {}, "m5": {}, "news": {}}
+CACHE = {"day": None, "days": 0, "cand": {}, "m5": {}, "m1": {}, "news": {}}
 BT = threading.Lock()
 
 def candidates(cal, today, days):
     """Дни с гэпом по всему рынку. Считается один раз, потом берётся из памяти."""
-    if CACHE["day"] != today: CACHE.update(day=today, days=0, cand={}, m5={}, news={})
+    if CACHE["day"] != today: CACHE.update(day=today, days=0, cand={}, m5={}, m1={}, news={})
     if CACHE["days"] >= days: return CACHE["cand"]
     syms = universe(); cand = {}
     start = at(date.fromisoformat(cal[0]["date"]), "0:00")
@@ -212,12 +223,18 @@ def test_day(x, nstart, cand, c):
     need = [t[1] for t in top if (t[1], day) not in CACHE["m5"]]
     got = bars(need, "5Min", at(d, "4:00"), close)
     for sym in need: CACHE["m5"][(sym, day)] = got.get(sym, [])
-    sigs = []
+    passed = []
     for _, sym, pc, _ in top:
-        b = CACHE["m5"][(sym, day)]
-        info = premarket([y for y in b if y["t"] < op], pc, c)
-        if not info: continue
-        reg = [y for y in b if op <= y["t"] < close]
+        info = premarket([y for y in CACHE["m5"][(sym, day)] if y["t"] < op], pc, c)
+        if info: passed.append((sym, info))
+    if c["tf"] == 1:  # минутки нужны только акциям, прошедшим фильтр премаркета
+        need = [x for x, _ in passed if (x, day) not in CACHE["m1"]]
+        got = bars(need, "1Min", op, close)
+        for sym in need: CACHE["m1"][(sym, day)] = got.get(sym, [])
+    sigs = []
+    for sym, info in passed:
+        src = CACHE["m1" if c["tf"] == 1 else "m5"][(sym, day)]
+        reg = [y for y in src if op <= y["t"] < close]
         sig = entry_signal(reg, info["pmh"], c, d)
         if sig: sigs.append((sym, sig, reg))
     day_news(day, [z[0] for z in sigs], nstart, close)
@@ -248,7 +265,7 @@ def backtest(c, days):
                 if time.time() - shown > 5: progress(f"Бэктест {days} дн.: {n}/{len(jobs)} дней"); shown = time.time()
         progress(f"Бэктест {days} дн. готов за {int(time.time() - began)} сек.")
         say(stats_text([t[3] for t in trades], f"Бэктест {days} дн. (топ-40 гэпов в день)") +
-            f"\n\nГэп {c['gap']}% | новости {','.join(c['grades'])} | тейк {c['rr']}R | стоп {c['buf']}%\n"
+            f"\n\nГэп {c['gap']}% | новости {','.join(c['grades'])} | свеча {c['tf']}м | стоп {label('sl', c['sl'])} | отступ {c['buf']}% | тело {c['body']}%+ | полнота {c['fill']}%+ | тейк {c['rr']}R\n"
             f"Вход до {c['last']} | цена ${c['price']}+ | объём {c['pmvol']} | проскальзывание {c['slip']}%")
         if trades:
             csv = "date,symbol,grade,R\n" + "".join(f"{a},{b},{g},{r:.2f}\n" for a, b, g, r in trades)
@@ -263,6 +280,7 @@ def start_backtest(s, days):
 
 # ---------- меню (всегда одно сообщение) ----------
 def label(k, v):
+    if k == "sl": return "за свечу" if v == "low" else "под PMH"
     if k == "grades": return ",".join(v)
     if k == "on": return "ВКЛ" if v else "ПАУЗА"
     if k == "pmvol": return f"{v//1000000}М" if v >= 1000000 else f"{v//1000}к"
@@ -365,8 +383,9 @@ def scan(s, day, op, close, watch):
     open_tr = [t for t in s["trades"] if t["r"] is None]
     syms = list({*watch, *(t["sym"] for t in open_tr if t["day"] == day.isoformat())})
     if not syms: return
-    data = bars(syms, "5Min", op, now, "iex")
-    closed = {k: [b for b in v if b["t"] + timedelta(minutes=5) <= min(now, close)] for k, v in data.items()}
+    step = timedelta(minutes=c["tf"])
+    data = bars(syms, f"{c['tf']}Min", op, now, "iex")
+    closed = {k: [b for b in v if b["t"] + step <= min(now, close)] for k, v in data.items()}
     for t in open_tr:
         if t["day"] != day.isoformat(): continue
         after = [b for b in closed.get(t["sym"], []) if b["t"] >= datetime.fromisoformat(t["time"])]
@@ -378,14 +397,14 @@ def scan(s, day, op, close, watch):
     for sym, w in watch.items():
         if sym in done: continue
         sig = entry_signal(closed.get(sym, []), w["pmh"], c, day)
-        if not sig or now - sig["time"] > timedelta(minutes=7): continue  # старый пробой не шлём
+        if not sig or now - sig["time"] > timedelta(minutes=3 if c["tf"] == 1 else 7): continue  # старый пробой не шлём
         qty = int(min(c["risk"] / (sig["entry"] - sig["stop"]), DEPOSIT / sig["entry"]))
         text = (f"LONG {sym} | новость {w['grade']}\nГэп: +{w['gap']:.1f}% | PMH {w['pmh']:.2f}\n"
                 f"Вход {sig['entry']:.2f}\nСтоп {sig['stop']:.2f}\nТейк {sig['tp']:.2f} ({c['rr']}R)\n"
-                f"Размер: {qty} акц. (депозит ${DEPOSIT})\nСвеча 5м закрылась выше хая премаркета.\n"
+                f"Размер: {qty} акц. (депозит ${DEPOSIT})\nСвеча {c['tf']}м закрылась выше хая премаркета.\n"
                 f"Новость: {w['head']}\n{w['url']}")
         say(text)
-        tg("sendPhoto", chat_id=CHAT, files={"photo": ("c.png", chart(sym, closed[sym], w["pmh"], sig))})
+        tg("sendPhoto", chat_id=CHAT, files={"photo": ("c.png", chart(sym, closed[sym], w["pmh"], sig, c["tf"]))})
         s["trades"].append({"sym": sym, "day": day.isoformat(), "time": sig["time"].isoformat(), "entry": sig["entry"],
                             "stop": sig["stop"], "tp": sig["tp"], "r": None}); save(s, True)
 
@@ -408,7 +427,7 @@ def main():
     s = load(); start = time.time(); watch = {}; day = None; sess = None; last = built = 0
     while time.time() - start < 5.6 * 3600:
         try:
-            commands(s)
+            commands(s, 5)
             now = datetime.now(NY)
             if day != now.date():
                 cal = calendar(now.date() - timedelta(days=10), now.date())
@@ -420,7 +439,7 @@ def main():
                 for t in s["trades"]:  # сделки прошлых дней, не закрытые из-за перерыва
                     if t["r"] is None and t["day"] < day.isoformat():
                         d = date.fromisoformat(t["day"]); a = datetime.fromisoformat(t["time"])
-                        res = result(bars([t["sym"]], "5Min", a, at(d, "15:59")).get(t["sym"], []), t["entry"], t["stop"], t["tp"], True)
+                        res = result(bars([t["sym"]], "1Min", a, at(d, "15:59")).get(t["sym"], []), t["entry"], t["stop"], t["tp"], True)
                         if res: t["r"] = res[0]
             if not sess: continue
             op, close, nstart = sess
@@ -431,7 +450,7 @@ def main():
                 if s["watch_day"] != day.isoformat():
                     s["watch_day"] = day.isoformat(); save(s, True)
                     say("Акции в игре:\n" + ("\n".join(f"{k} +{v['gap']:.1f}% [{v['grade']}] PMH {v['pmh']:.2f}: {v['head'][:80]}" for k, v in watch.items()) or "нет подходящих"))
-            if op <= now <= close + timedelta(minutes=10) and time.time() - last > 45:
+            if op <= now <= close + timedelta(minutes=10) and time.time() - last > 15:
                 last = time.time(); scan(s, day, op, close, watch)
         except Exception as e:
             traceback.print_exc()
