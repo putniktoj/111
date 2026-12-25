@@ -40,7 +40,7 @@
   "buf": 0.1,
   "last": "11:00",
   "price": 2,
-  "pmvol": 1000000,
+  "pmvol": 100000,
   "risk": 20,
   "slip": 0.05,
   "on": true,
@@ -55,6 +55,6 @@
   "fill": 50
  },
  "trades": [],
- "offset": 546686077,
+ "offset": 546686079,
  "watch_day": "2026-12-24"
 }
