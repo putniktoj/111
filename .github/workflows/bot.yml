@@ -1,23 +1,31 @@
-name: news-gappers
+name: kinetic-bot
 on:
-  schedule: [{cron: "17 */2 * * *"}]
   workflow_dispatch:
-concurrency: {group: bot, cancel-in-progress: false}
-permissions: {contents: write}
+  schedule:
+    - cron: "17 */6 * * *"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: kinetic-bot
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
-        with: {ref: "${{ github.ref_name }}"}
       - uses: actions/setup-python@v5
-        with: {python-version: "3.12"}
+        with:
+          python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: git config user.name bot && git config user.email bot@users.noreply.github.com
-      - run: python bot.py
+      - run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+      - run: python -u bot.py
         env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
-          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+      - name: restart
+        run: gh workflow run bot.yml --ref ${{ github.ref_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}
